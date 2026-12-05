@@ -1,5 +1,6 @@
 //! Эмодзи в стиле Telegram (Apple): картинки подгружаются с web.telegram.org —
-//! тем же способом, что и в Telegram Web, — и кешируются в `data/emoji`.
+//! тем же способом, что и в Telegram Web, — и кешируются в `cache.db`
+//! (старый кэш из папки `data/emoji` переносится туда при первом обращении).
 //! Пока картинки нет, интерфейс показывает системный глиф.
 
 use std::collections::HashSet;
@@ -39,10 +40,9 @@ fn candidates(code: &str) -> Vec<String> {
     v
 }
 
-fn dir(size: u32) -> PathBuf {
-    let d = crate::config::data_dir().join("emoji").join(size.to_string());
-    let _ = std::fs::create_dir_all(&d);
-    d
+/// Папка старого файлового кэша (только для переноса в `cache.db`).
+fn legacy_dir(size: u32) -> PathBuf {
+    crate::config::data_dir().join("emoji").join(size.to_string())
 }
 
 /// Это эмодзи (одна графема)?
@@ -101,51 +101,55 @@ impl EmojiLoader {
 
 fn load(agent: &ureq::Agent, emoji: &str, size: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let code = code_of(emoji);
-    let d = dir(size);
-    let file = d.join(format!("{code}.png"));
-    let missing = d.join(format!("{code}.none"));
-    if !file.exists() {
-        if missing.exists() {
-            return None;
-        }
-        let folder = if size >= BIG { "img-apple-160" } else { "img-apple-64" };
-        let mut bytes = None;
-        for c in candidates(&code) {
-            let url = format!("https://web.telegram.org/a/{folder}/{c}.png");
-            match agent.get(&url).call() {
-                Ok(mut resp) => {
-                    if let Ok(b) = resp.body_mut().read_to_vec() {
-                        bytes = Some(b);
-                        break;
-                    }
-                }
-                // Сеть недоступна — не запоминаем, попробуем при следующем запуске.
-                Err(
-                    e @ (ureq::Error::Io(_)
-                    | ureq::Error::Timeout(_)
-                    | ureq::Error::HostNotFound
-                    | ureq::Error::ConnectionFailed),
-                ) => {
-                    log::warn!("emoji {code}: {e}");
-                    return None;
-                }
-                // 404, редирект и т.п. — такой картинки нет, пробуем следующий вариант.
-                Err(_) => continue,
-            }
-        }
-        match bytes {
-            Some(b) => {
-                let tmp = file.with_extension("part");
-                if std::fs::write(&tmp, &b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &file);
-                }
-            }
-            None => {
-                let _ = std::fs::write(&missing, b"");
+    let key = format!("emoji:{size}:{code}");
+    let legacy = legacy_dir(size);
+    let bytes = match crate::cache::get_or_import(&key, &legacy.join(format!("{code}.png"))) {
+        Some(b) => b,
+        None => {
+            let none = legacy.join(format!("{code}.none"));
+            if none.exists() {
+                crate::cache::put(&key, &[]);
+                let _ = std::fs::remove_file(none);
                 return None;
             }
+            download(agent, &code, size, &key)?
+        }
+    };
+    // Пустое значение — у эмодзи нет картинки.
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
+}
+
+/// Скачать картинку эмодзи и положить в кэш. `None` — сеть недоступна
+/// (не запоминаем, попробуем при следующем запуске).
+fn download(agent: &ureq::Agent, code: &str, size: u32, key: &str) -> Option<Vec<u8>> {
+    let folder = if size >= BIG { "img-apple-160" } else { "img-apple-64" };
+    for c in candidates(code) {
+        let url = format!("https://web.telegram.org/a/{folder}/{c}.png");
+        match agent.get(&url).call() {
+            Ok(mut resp) => {
+                if let Ok(b) = resp.body_mut().read_to_vec() {
+                    crate::cache::put(key, &b);
+                    return Some(b);
+                }
+            }
+            Err(
+                e @ (ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed),
+            ) => {
+                log::warn!("emoji {code}: {e}");
+                return None;
+            }
+            // 404, редирект и т.п. — такой картинки нет, пробуем следующий вариант.
+            Err(_) => continue,
         }
     }
-    let img = image::open(&file).ok()?.to_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
+    // Ни одного варианта нет — запоминаем, чтобы не спрашивать снова.
+    crate::cache::put(key, &[]);
+    Some(Vec::new())
 }

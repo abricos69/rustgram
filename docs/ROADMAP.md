@@ -54,8 +54,11 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 | Load 100 older messages | 1–21 ms, growing with the feed | **~1.2 ms, constant** |
 | Reopen a chat with 2,000 loaded messages | 22 ms | **~1 ms** |
 | Server refresh of an open chat | full rebuild | **0.03 ms** (changed rows only) |
-| Window created | ~320 ms | **~170–230 ms** |
-| Memory (RSS) | 142 MB | **48 MB** |
+| Window on screen | ~350 ms | **~190 ms**; the Telegram connection starts at ~5 ms, in parallel |
+| Photo decode + resize (800×600) | ~17 ms | **~8 ms** (resize 11.7 → 2.2 ms) |
+| Avatars in memory (2,000 chats) | all decoded at startup (~200 MB) | **only visible ones** (9 rows = 0.9 MB) |
+| 1,000 small cached images read | 40 ms (files) | **10 ms** (SQLite) |
+| Memory (RSS) | 142 MB | **50 MB** |
 
 | Item | How | Status |
 |---|---|---|
@@ -71,10 +74,11 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 | **Texture cache with a budget** | 160 MB LRU; other chats are evicted first | ✅ |
 | **Parallel chunked downloads** | grammers 0.12 already downloads files over 10 MB with 4 parallel workers. Left: progress, queue and cancel (Stage 6) | ✅ built in |
 | **Windowed feed** | Not needed at current numbers (48 MB with 2,000 loaded messages). Revisit if memory grows | ⏸ |
-| **Small files into a database** | Emoji, avatars and sticker thumbnails as BLOBs in `cache.db` instead of thousands of files | ⏳ |
-| **Lazy avatars** | Avatars are decoded at 160 px for every chat at startup; decode on visibility and at display size instead | ⏳ |
-| **Faster image resizing** | `fast_image_resize` (SIMD) instead of `thumbnail` — runs on the worker, so measure first | ⏳ |
-| **Startup** | `AppWindow::new()` still takes ~170 ms; profile Slint backend and font initialization | ⏳ |
+| **Small files into a database** | Emoji and avatars live as BLOBs in `cache.db` (4× faster reads than separate files, no per-file antivirus scans); old file caches migrate on first access. Photos and stickers stay files — the viewer and "open" need real paths | ✅ |
+| **Lazy avatars** | A chat row asks for its avatar when it appears on screen; two background threads read and decode from `cache.db` (LIFO), and only misses go to the network — straight to the avatar's DC. 32 MB LRU | ✅ |
+| **Faster image resizing** | `fast_image_resize` (SIMD): JPEGs are resized as RGB before the RGBA conversion — 5× faster than `image::thumbnail` | ✅ |
+| **Startup** | The remaining ~165 ms is Slint's backend init (winit + system font discovery via fontique) — outside our code. The Telegram worker now starts before it, so connecting overlaps with UI init | ✅ |
+| **Stripped avatar thumbnails** | Avatars also carry stripped thumbnails; showing them would give blurred avatars even before the first download. Small win after the first run, since avatars are cached | ⏳ optional |
 | **Build flags** | `panic = "abort"` was dropped: a panic in one background task would then kill the whole client. A separate `x86-64-v3` build stays optional | — |
 
 ## Stage 1 — live media
@@ -156,7 +160,7 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 | Database and search | SQLite (WAL, FTS5 trigram) via rusqlite | ⚙️ |
 | Allocator | mimalloc | ⚙️ |
 | JPEG / WebP / PNG | zune-jpeg, image-webp, png (via `image`) | 🦀 |
-| Resizing | fast_image_resize | 🦀 |
+| Resizing | fast_image_resize | 🦀 ✅ |
 | In-memory cache | quick_cache | 🦀 |
 | Frame compression | lz4_flex | 🦀 |
 | gzip (TGS, wallpapers) | flate2 + zlib-rs | 🦀 |
@@ -177,7 +181,7 @@ complete replacement exists, rlottie and libvpx go away.
 
 ## Order of work
 
-1. Finish Stage 0: small-file cache, lazy avatars, startup profiling.
+1. Stage 0 is done; next is the animation engine.
 2. Animation engine → TGS → voice → MP4 → WebM → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.

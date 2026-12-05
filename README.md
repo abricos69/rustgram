@@ -53,8 +53,11 @@ Opening a chat is instant: the local copy is shown first, then quietly refreshed
 only the rows that actually changed are redrawn. Photos show a blurred preview straight from the message
 while the full image downloads directly from the right data center, and only for what is on screen.
 
-Measured on a 100,000-message chat: local search in **4–11 ms**, loading 100 older messages in
-**~1.2 ms**, **48 MB** of RAM. Run the benchmark yourself:
+Avatars and images are loaded only for what is visible, small files live in one SQLite cache instead of
+thousands of files, and the connection to Telegram starts before the window is even created.
+
+Measured on a 100,000-message chat and 2,000 chats: window on screen in **~190 ms**, local search in
+**4–11 ms**, loading 100 older messages in **~1.2 ms**, **~50 MB** of RAM. Run the benchmark yourself:
 
 ```powershell
 rustgram.exe --bench   # builds a big demo database once, writes results to data\rustgram.log
@@ -90,7 +93,8 @@ in a `data` folder next to the executable:
 |---|---|
 | `rustgram.db` | session, chats, messages, deleted messages, edit history |
 | `settings.json` | api_id / api_hash and preferences |
-| `media\`, `avatars\`, `emoji\` | cached photos, stickers, avatars and emoji |
+| `cache.db` | cached avatars and emoji |
+| `media\` | cached photos and stickers |
 | `downloads\` | downloaded files |
 | `rustgram.log` | log file |
 

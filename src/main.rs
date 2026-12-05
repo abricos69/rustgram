@@ -6,9 +6,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cache;
 mod config;
 mod demo;
 mod emoji;
+mod loader;
 mod perf;
 mod session;
 mod store;
@@ -165,7 +167,6 @@ fn main() -> anyhow::Result<()> {
     });
 
     let settings = config::Settings::load();
-    select_renderer(settings.gpu || has("--gpu"));
     let db = match (demo, big) {
         (false, _) => "rustgram.db",
         (true, false) => "demo.db",
@@ -173,12 +174,26 @@ fn main() -> anyhow::Result<()> {
     };
     perf::mark("settings loaded");
     let store = Arc::new(store::Store::open(&config::data_dir().join(db))?);
+    let cache_db = match (demo, big) {
+        (false, _) => "cache.db",
+        (true, false) => "demo-cache.db",
+        (true, true) => "demo-big-cache.db",
+    };
+    if let Err(e) = cache::init(&config::data_dir().join(cache_db)) {
+        log::warn!("cache.db: {e}");
+    }
     perf::mark("database open");
+    // Подключение к Telegram идёт параллельно с инициализацией интерфейса:
+    // запуск бэкенда Slint (winit + поиск системных шрифтов) занимает ~170 мс.
+    let link = ui::start_worker(store.clone(), &settings, demo);
+    perf::mark("worker started");
+    select_renderer(settings.gpu || has("--gpu"));
+    perf::mark("ui backend ready");
 
     let window = AppWindow::new()?;
     perf::mark("window created");
     perf::watch_frames(window.window());
-    ui::setup(&window, store, settings, opts)?;
+    ui::setup(&window, store, settings, opts, link)?;
     perf::mark("ui ready");
     window.show()?;
     perf::mark("window shown");

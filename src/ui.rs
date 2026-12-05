@@ -294,6 +294,8 @@ impl FeedModel {
 
 /// Сколько памяти (RGBA) могут занимать картинки ленты.
 const IMAGE_BUDGET: usize = 160 << 20;
+/// И аватарки (160×160 RGBA ≈ 100 КБ, то есть около 300 штук).
+const AVATAR_BUDGET: usize = 32 << 20;
 
 struct CachedImage {
     img: Image,
@@ -301,46 +303,51 @@ struct CachedImage {
     used: Cell<u64>,
 }
 
-/// Картинки ленты с лимитом по памяти: при переполнении вытесняются давно
-/// не показанные, в первую очередь — из других чатов.
-#[derive(Default)]
-struct ImageCache {
-    map: HashMap<(i64, i32), CachedImage>,
+/// Картинки с лимитом по памяти: при переполнении вытесняются давно
+/// не показанные (картинки ленты — в первую очередь из других чатов).
+struct ImageCache<K> {
+    map: HashMap<K, CachedImage>,
     bytes: usize,
+    budget: usize,
     tick: Cell<u64>,
 }
 
-impl ImageCache {
+impl<K: std::hash::Hash + Eq + Copy> ImageCache<K> {
+    fn new(budget: usize) -> Self {
+        Self { map: HashMap::new(), bytes: 0, budget, tick: Cell::new(0) }
+    }
+
     fn touch(&self) -> u64 {
         let t = self.tick.get() + 1;
         self.tick.set(t);
         t
     }
 
-    fn get(&self, key: &(i64, i32)) -> Option<Image> {
+    fn get(&self, key: &K) -> Option<Image> {
         let e = self.map.get(key)?;
         e.used.set(self.touch());
         Some(e.img.clone())
     }
 
-    fn contains(&self, key: &(i64, i32)) -> bool {
+    fn contains(&self, key: &K) -> bool {
         self.map.contains_key(key)
     }
 
-    /// Положить картинку; возвращает вытесненные ключи.
-    fn insert(&mut self, key: (i64, i32), img: Image, bytes: usize, open: Option<i64>) -> Vec<(i64, i32)> {
+    /// Положить картинку; `keep` отмечает ключи, которые лучше не вытеснять.
+    /// Возвращает вытесненные ключи.
+    fn insert(&mut self, key: K, img: Image, bytes: usize, keep: impl Fn(&K) -> bool) -> Vec<K> {
         let used = Cell::new(self.touch());
         if let Some(old) = self.map.insert(key, CachedImage { img, bytes, used }) {
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
         let mut evicted = Vec::new();
-        while self.bytes > IMAGE_BUDGET {
+        while self.bytes > self.budget {
             let victim = self
                 .map
                 .iter()
                 .filter(|(k, _)| **k != key)
-                .min_by_key(|(k, e)| (Some(k.0) == open, e.used.get()))
+                .min_by_key(|(k, e)| (keep(k), e.used.get()))
                 .map(|(k, _)| *k);
             let Some(v) = victim else { break };
             if let Some(e) = self.map.remove(&v) {
@@ -372,7 +379,9 @@ struct Ui {
     chat_order: Vec<i64>,
     folder_model: Rc<VecModel<FolderItem>>,
     chats_dirty: bool,
-    avatars: HashMap<i64, Image>,
+    avatars: ImageCache<i64>,
+    avatar_requested: HashSet<i64>,
+    avatar_loader: crate::loader::AvatarLoader,
     typing: HashMap<i64, (String, Instant)>,
     statuses: HashMap<i64, String>,
     drafts: HashMap<i64, String>,
@@ -381,7 +390,7 @@ struct Ui {
     msgs: Vec<MsgRow>,
     msg_model: Rc<FeedModel>,
     shown: Vec<i32>,
-    images: ImageCache,
+    images: ImageCache<(i64, i32)>,
     /// Размытые превью фото открытого чата (декодируются из байтов самого сообщения).
     thumbs: RefCell<HashMap<i32, Image>>,
     image_requested: HashSet<(i64, i32)>,
@@ -469,11 +478,32 @@ pub struct DemoOpts {
     pub bench: bool,
 }
 
+/// Связь с воркером Telegram. Воркер запускается до создания окна, чтобы
+/// подключение к серверу шло параллельно с инициализацией интерфейса.
+pub struct WorkerLink {
+    tg: TgHandle,
+    rx: std::sync::mpsc::Receiver<Event>,
+    scheduled: Arc<AtomicBool>,
+    sink: EventSink,
+}
+
+pub fn start_worker(store: Arc<Store>, settings: &Settings, demo: bool) -> WorkerLink {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scheduled = Arc::new(AtomicBool::new(false));
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        let _ = slint::invoke_from_event_loop(drain_events);
+    });
+    let sink = EventSink::new(tx, scheduled.clone(), wake);
+    let tg = if demo { TgHandle::dummy() } else { tg::spawn(store, settings.clone(), sink.clone()) };
+    WorkerLink { tg, rx, scheduled, sink }
+}
+
 pub fn setup(
     window: &AppWindow,
     store: Arc<Store>,
     settings: Settings,
     demo: Option<DemoOpts>,
+    link: WorkerLink,
 ) -> anyhow::Result<()> {
     let _span = crate::perf::Span::new("ui.setup", 0);
     let app = window.global::<App>();
@@ -492,19 +522,7 @@ pub fn setup(
     app.set_screen(ss(if settings.has_api() { "connecting" } else { "api" }));
 
     // Канал событий воркер → UI.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let scheduled = Arc::new(AtomicBool::new(false));
-    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
-        let _ = slint::invoke_from_event_loop(drain_events);
-    });
-    let sink = EventSink::new(tx, scheduled.clone(), wake);
-    let tg = if demo.is_some() {
-        drop(sink);
-        TgHandle::dummy()
-    } else {
-        tg::spawn(store.clone(), settings.clone(), sink)
-    };
-
+    crate::perf::mark("models ready");
     // Трей (если система его поддерживает).
     let tray = match Tray::new() {
         Ok(t) => {
@@ -532,6 +550,7 @@ pub fn setup(
         }
     };
     let has_tray = tray.is_some();
+    crate::perf::mark("tray ready");
 
     // Закрытие окна: прячем в трей (если он есть), иначе выходим.
     window.window().on_close_requested(move || {
@@ -556,11 +575,11 @@ pub fn setup(
     let ui = Ui {
         window: window.clone_strong(),
         tray,
-        tg,
+        tg: link.tg,
         store,
         settings,
-        rx,
-        scheduled,
+        rx: link.rx,
+        scheduled: link.scheduled,
         me_id: 0,
         chats: HashMap::new(),
         folders: Vec::new(),
@@ -570,7 +589,9 @@ pub fn setup(
         chat_order: Vec::new(),
         folder_model,
         chats_dirty: false,
-        avatars: HashMap::new(),
+        avatars: ImageCache::new(AVATAR_BUDGET),
+        avatar_requested: HashSet::new(),
+        avatar_loader: crate::loader::AvatarLoader::new(link.sink.clone()),
         typing: HashMap::new(),
         statuses: HashMap::new(),
         drafts: HashMap::new(),
@@ -578,7 +599,7 @@ pub fn setup(
         msgs: Vec::new(),
         msg_model,
         shown: Vec::new(),
-        images: ImageCache::default(),
+        images: ImageCache::new(IMAGE_BUDGET),
         thumbs: RefCell::new(HashMap::new()),
         image_requested: HashSet::new(),
         downloading: HashSet::new(),
@@ -623,6 +644,8 @@ pub fn setup(
             run_bench();
         }
     }
+    // События, пришедшие от воркера до создания интерфейса, ждут в канале.
+    let _ = slint::invoke_from_event_loop(drain_events);
     Ok(())
 }
 
@@ -667,11 +690,15 @@ fn run_bench() {
                 });
             }
             _ => {
+                let (avatars, avatar_mb) =
+                    with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
                 log::info!(
                     target: "rustgram::perf",
-                    "BENCH SUMMARY (RSS {:.0} MB, CPU {:.0} ms):{}",
+                    "BENCH SUMMARY (RSS {:.0} MB, CPU {:.0} ms, avatars decoded {} = {:.1} MB):{}",
                     perf::rss_mb(),
                     perf::cpu_ms(),
+                    avatars,
+                    avatar_mb,
                     perf::summary()
                 );
                 keep.stop();
@@ -802,6 +829,11 @@ fn register_callbacks(app: &App<'_>) {
         }
     });
     cb!(on_request_image, |u, id| u.request_image(id));
+    cb!(on_request_avatar, |u, id| {
+        if let Ok(id) = id.parse() {
+            u.request_avatar(id)
+        }
+    });
     cb!(on_show_versions, |u, id| u.show_versions(id));
     cb!(on_goto_message, |u, id| u.goto_message(id));
 
@@ -1009,7 +1041,8 @@ impl Ui {
     fn logout(&mut self) {
         self.close_chat();
         self.chats.clear();
-        self.avatars.clear();
+        self.avatars = ImageCache::new(AVATAR_BUDGET);
+        self.avatar_requested.clear();
         self.chats_dirty = true;
         self.app().set_screen(ss("connecting"));
         self.tg.send(Cmd::Logout);
@@ -1150,7 +1183,8 @@ impl Ui {
             }
             Event::Image { chat, id, buf } => {
                 let bytes = buf.as_bytes().len();
-                for k in self.images.insert((chat, id), Image::from_rgba8(buf), bytes, self.open) {
+                let open = self.open;
+                for k in self.images.insert((chat, id), Image::from_rgba8(buf), bytes, |k| Some(k.0) == open) {
                     // Вытесненную картинку можно будет запросить снова.
                     self.image_requested.remove(&k);
                 }
@@ -1159,15 +1193,25 @@ impl Ui {
                 }
             }
             Event::Avatar { chat, buf } => {
+                let bytes = buf.as_bytes().len();
                 let img = Image::from_rgba8(buf);
                 if chat == self.me_id {
                     self.app().set_me_avatar(img.clone());
                     self.app().set_me_has_avatar(true);
                 }
-                self.avatars.insert(chat, img);
+                let (me, open) = (self.me_id, self.open);
+                for k in self.avatars.insert(chat, img, bytes, |k| *k == me || Some(*k) == open) {
+                    // Вытесненную аватарку можно будет запросить снова.
+                    self.avatar_requested.remove(&k);
+                }
                 self.chats_dirty = true;
                 if self.open == Some(chat) {
                     self.refresh_header();
+                }
+            }
+            Event::AvatarMissing { chat, photo_id } => {
+                if !self.demo {
+                    self.tg.send(Cmd::LoadAvatar { chat, photo_id });
                 }
             }
             Event::DownloadDone { chat, id, path, open } => {
@@ -1315,7 +1359,7 @@ impl Ui {
             .get(&c.id)
             .map(|(t, _)| t.clone())
             .unwrap_or_default();
-        let avatar = self.avatars.get(&c.id).cloned();
+        let avatar = self.avatars.get(&c.id);
         ChatItem {
             id: ss(c.id.to_string()),
             name: ss(&c.name),
@@ -1516,6 +1560,7 @@ impl Ui {
         app.set_draft(ss(self.drafts.get(&id).cloned().unwrap_or_default()));
         app.set_focus_request(app.get_focus_request() + 1);
         self.refresh_header();
+        self.request_avatar(id);
         match at {
             Some(msg) => self.tg.send(Cmd::JumpTo { chat: id, id: msg }),
             None => self.tg.send(Cmd::OpenChat(id)),
@@ -1548,7 +1593,7 @@ impl Ui {
         app.set_open_status_active(active);
         app.set_open_initials(ss(initials(&name)));
         app.set_open_color(color_for(id));
-        let avatar = self.avatars.get(&id).cloned();
+        let avatar = self.avatars.get(&id);
         app.set_open_has_avatar(avatar.is_some() && kind != ChatKind::Saved);
         app.set_open_avatar(avatar.unwrap_or_default());
         app.set_open_read_only(chat.is_some_and(|c| !c.can_write));
@@ -1707,6 +1752,19 @@ impl Ui {
             self.scroll_to(self.shown.len() - 1, 0);
         }
         self.app().set_at_bottom(true);
+    }
+
+    /// Строка чата появилась на экране (вызывается из Slint): аватарка
+    /// читается из кэша в фоне, а если её там нет — скачивается воркером.
+    fn request_avatar(&mut self, chat: i64) {
+        if self.avatars.contains(&chat) || self.avatar_requested.contains(&chat) {
+            return;
+        }
+        let Some(photo_id) = self.chats.get(&chat).map(|c| c.photo_id).filter(|p| *p != 0) else {
+            return;
+        };
+        self.avatar_requested.insert(chat);
+        self.avatar_loader.load(chat, photo_id);
     }
 
     /// Строка с картинкой появилась на экране (вызывается из Slint).

@@ -303,6 +303,8 @@ export global App {
     callback load-image(int);
     // Строка с картинкой появилась на экране — загрузить, если включена автозагрузка.
     callback request-image(int);
+    // Строка чата появилась на экране — загрузить аватарку (из кэша или с сервера).
+    callback request-avatar(string);
     callback show-versions(int);
     callback goto-message(int);
 

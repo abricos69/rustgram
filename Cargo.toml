@@ -34,6 +34,7 @@ serde_json = "1.0.154"
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls"] }
 emojis = "0.9.1"
 unicode-segmentation = "1.13.3"
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["image"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

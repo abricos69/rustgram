@@ -122,7 +122,9 @@ pub const BIG: i64 = 1_000_777;
 /// База заполняется один раз, повторные запуски только читают её.
 pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     if store.get_message(BIG, 1).is_some() {
-        return store.load_chats();
+        let chats = store.load_chats();
+        seed_avatars(&chats);
+        return chats;
     }
     let t = std::time::Instant::now();
     let kinds = [ChatKind::User, ChatKind::Group, ChatKind::Channel, ChatKind::User, ChatKind::Bot];
@@ -134,9 +136,12 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
             ChatKind::Group => -(10_000 + i),
             _ => 2_000_000 + i,
         };
-        chats.push(chat(id, &format!("Чат №{i}"), kind, &format!("Сообщение {i} 🙂"), 60 * i, (i % 7) as i32));
+        let mut c = chat(id, &format!("Чат №{i}"), kind, &format!("Сообщение {i} 🙂"), 60 * i, (i % 7) as i32);
+        c.photo_id = 5_000 + i;
+        chats.push(c);
     }
     store.upsert_chats(&chats);
+    seed_avatars(&chats);
 
     let words = [
         "привет", "как", "дела", "сегодня", "релиз", "Rust", "быстро", "сообщение", "проверка", "завтра",
@@ -187,3 +192,22 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
 }
 
 const CHANNEL_BASE: i64 = -1_000_000_100_000;
+
+/// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.
+fn seed_avatars(chats: &[ChatRow]) {
+    for c in chats.iter().filter(|c| c.photo_id != 0) {
+        let key = crate::cache::avatar_key(c.id, c.photo_id);
+        if crate::cache::get(&key).is_some() {
+            continue;
+        }
+        let s = c.photo_id as u32;
+        let (r, g, b) = ((s * 67 % 180 + 40) as u8, (s * 29 % 180 + 40) as u8, (s * 13 % 180 + 40) as u8);
+        let img = image::RgbImage::from_fn(160, 160, |x, y| {
+            image::Rgb([r.wrapping_add((x / 3) as u8), g.wrapping_add((y / 3) as u8), b])
+        });
+        let mut jpeg = Vec::new();
+        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&img).is_ok() {
+            crate::cache::put(&key, &jpeg);
+        }
+    }
+}

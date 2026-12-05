@@ -63,6 +63,8 @@ pub struct ChatRow {
     pub read_outbox: i32,
     pub read_inbox: i32,
     pub photo_id: i64,
+    /// DC, где лежит аватарка (0 — неизвестно): скачивание сразу оттуда.
+    pub photo_dc: i32,
     /// Последнее сообщение отправлено мной.
     pub last_out: bool,
     /// Можно ли писать (в каналах — только админам).
@@ -276,6 +278,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch("PRAGMA user_version = 1;")?;
         tx.commit()?;
     }
+    if version < 2 {
+        // v2: DC аватарки чата — для ленивой загрузки без лишнего перенаправления.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE chats ADD COLUMN photo_dc INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -318,7 +329,7 @@ fn ulower(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 const CHAT_COLS: &str = "id, name, kind, is_contact, unread, mentions, reactions, unread_mark, muted, pinned, \
-     folder_id, last_text, last_date, top_id, read_outbox, read_inbox, photo_id, last_out, can_write";
+     folder_id, last_text, last_date, top_id, read_outbox, read_inbox, photo_id, last_out, can_write, photo_dc";
 
 fn msg_from_row(r: &Row<'_>) -> rusqlite::Result<MsgRow> {
     Ok(MsgRow {
@@ -368,6 +379,7 @@ fn chat_from_row(r: &Row<'_>) -> rusqlite::Result<ChatRow> {
         photo_id: r.get(16)?,
         last_out: r.get(17)?,
         can_write: r.get(18)?,
+        photo_dc: r.get(19)?,
     })
 }
 
@@ -528,7 +540,7 @@ impl Store {
         let Ok(tx) = db.transaction() else { return };
         {
             let sql = format!(
-                "INSERT OR REPLACE INTO chats({CHAT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
+                "INSERT OR REPLACE INTO chats({CHAT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"
             );
             let Ok(mut st) = tx.prepare_cached(&sql) else {
                 return;
@@ -553,7 +565,8 @@ impl Store {
                     c.read_inbox,
                     c.photo_id,
                     c.last_out,
-                    c.can_write
+                    c.can_write,
+                    c.photo_dc
                 ]);
             }
         }
@@ -1003,7 +1016,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(ids(&s.search(None, "стар", 10)), vec![2, 1]);
         let v: i32 = s.db().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         // Повторное открытие не мигрирует второй раз.
         drop(s);
         let s = Store::open(&path).unwrap();

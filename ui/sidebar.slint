@@ -10,6 +10,15 @@ export component ChatRow inherits Rectangle {
     in property <bool> selected;
     in property <bool> compact;
     callback clicked();
+    // Аватарка грузится, только когда строка на экране: ListView создаёт
+    // элементы лишь для видимых строк.
+    function want-avatar() {
+        if !root.chat.has-avatar {
+            App.request-avatar(root.chat.id);
+        }
+    }
+    init => { self.want-avatar(); }
+    changed chat => { self.want-avatar(); }
     height: root.compact ? 56px : 72px;
 
     private property <color> sub-color: root.selected ? #ffffffd9 : Theme.text-dim;

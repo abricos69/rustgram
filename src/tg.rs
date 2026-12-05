@@ -58,6 +58,8 @@ pub enum Cmd {
     ReadAll,
     Download { chat: i64, id: i32, open: bool },
     LoadImage { chat: i64, id: i32 },
+    /// Скачать аватарку, которой нет в кэше.
+    LoadAvatar { chat: i64, photo_id: i64 },
     Typing(i64),
     SearchServer { chat: i64, query: String },
     SettingsChanged(Settings),
@@ -115,6 +117,8 @@ pub enum Event {
     MsgRemoved { chat: i64, ids: Vec<i32> },
     Image { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel> },
     Avatar { chat: i64, buf: SharedPixelBuffer<Rgba8Pixel> },
+    /// Аватарки нет в кэше — нужно скачать.
+    AvatarMissing { chat: i64, photo_id: i64 },
     DownloadDone { chat: i64, id: i32, path: String, open: bool },
     DownloadFailed { chat: i64, id: i32 },
     ReadAllProgress { done: usize, total: usize },
@@ -254,6 +258,7 @@ struct Shared {
     /// Когда последний раз отправляли «печатает…» по чатам.
     typing_sent: Mutex<HashMap<i64, Instant>>,
     images: Semaphore,
+    avatars: Semaphore,
     /// Очередь картинок для ленты: обслуживается с конца (LIFO), чтобы первым
     /// грузилось то, что пользователь видит сейчас, а не то, что уже пролистал.
     image_queue: Mutex<Vec<(i64, i32)>>,
@@ -449,6 +454,7 @@ async fn worker_main(
         self_deleted: Mutex::new(HashSet::new()),
         typing_sent: Mutex::new(HashMap::new()),
         images: Semaphore::new(4),
+        avatars: Semaphore::new(4),
         image_queue: Mutex::new(Vec::new()),
         syncing: Mutex::new(HashSet::new()),
         picker_docs: Mutex::new(Vec::new()),
@@ -595,18 +601,7 @@ impl Worker {
         {
             self.sink.send(Event::Folders(f));
         }
-        // Аватарки из кэша на диске.
-        let sink = self.sink.clone();
-        tokio::task::spawn_blocking(move || {
-            for c in chats.iter().filter(|c| c.photo_id != 0) {
-                let path = avatar_path(c.id, c.photo_id);
-                if path.exists()
-                    && let Some(buf) = decode_image(&path, 160, true)
-                {
-                    sink.send(Event::Avatar { chat: c.id, buf });
-                }
-            }
-        });
+        // Аватарки грузятся лениво: интерфейс просит только видимые.
     }
 
     async fn on_authorized(&mut self) {
@@ -636,12 +631,7 @@ impl Worker {
                 let photo_id = me.photo().map(|p| p.photo_id).unwrap_or(0);
                 if photo_id != 0 {
                     let actx = ctx.clone();
-                    let peer = Peer::User(me);
-                    tokio::spawn(async move {
-                        if let Ok(Some(photo)) = peer.photo(false).await {
-                            fetch_avatar(&actx, id, photo_id, &photo).await;
-                        }
-                    });
+                    tokio::spawn(async move { load_avatar(&actx, id, photo_id).await });
                 }
             }
             Err(e) => log::warn!("get_me: {e}"),
@@ -873,6 +863,7 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::MarkRead(chat) => ctx.mark_read(chat, true).await,
         Cmd::ReadAll => read_all(&ctx).await,
         Cmd::Download { chat, id, open } => download(&ctx, chat, id, open).await,
+        Cmd::LoadAvatar { chat, photo_id } => load_avatar(&ctx, chat, photo_id).await,
         Cmd::LoadImage { chat, id } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
                 q.push((chat, id));
@@ -914,13 +905,15 @@ fn peer_kind(peer: &Peer) -> (ChatKind, bool) {
     }
 }
 
-fn peer_photo_id(peer: &Peer) -> i64 {
+/// id аватарки и DC, где она лежит.
+fn peer_photo(peer: &Peer) -> (i64, i32) {
     match peer {
-        Peer::User(u) => u.photo().map(|p| p.photo_id).unwrap_or(0),
-        Peer::Group(g) => g.photo().map(|p| p.photo_id).unwrap_or(0),
-        Peer::Channel(c) => c.photo().map(|p| p.photo_id).unwrap_or(0),
-        _ => 0,
+        Peer::User(u) => u.photo().map(|p| (p.photo_id, p.dc_id)),
+        Peer::Group(g) => g.photo().map(|p| (p.photo_id, p.dc_id)),
+        Peer::Channel(c) => c.photo().map(|p| (p.photo_id, p.dc_id)),
+        _ => None,
     }
+    .unwrap_or((0, 0))
 }
 
 fn chat_from_peer(peer: &Peer) -> ChatRow {
@@ -935,7 +928,8 @@ fn chat_from_peer(peer: &Peer) -> ChatRow {
         kind,
         is_contact,
         pinned: -1,
-        photo_id: peer_photo_id(peer),
+        photo_id: peer_photo(peer).0,
+        photo_dc: peer_photo(peer).1,
         can_write: match peer {
             Peer::Channel(c) => c.admin_rights().is_some(),
             _ => true,
@@ -981,7 +975,6 @@ async fn load_dialogs(ctx: Ctx) {
     ctx.sink.send(Event::Connection("Загрузка чатов…".into()));
     let mut iter = ctx.client.iter_dialogs();
     let mut all: Vec<ChatRow> = Vec::new();
-    let mut photos = Vec::new();
     let (mut pin_main, mut pin_archive) = (0, 0);
     let mut last_emit = Instant::now();
     loop {
@@ -991,11 +984,6 @@ async fn load_dialogs(ctx: Ctx) {
                 let pin = if archived { &mut pin_archive } else { &mut pin_main };
                 let row = dialog_to_chat(&ctx, &d, pin);
                 ctx.remember_name(row.id, &row.name);
-                if row.photo_id != 0
-                    && let Ok(Some(photo)) = d.peer().photo(false).await
-                {
-                    photos.push((row.id, row.photo_id, photo));
-                }
                 all.push(row);
                 // Показываем список по мере загрузки.
                 if last_emit.elapsed() > Duration::from_millis(400) {
@@ -1012,34 +1000,43 @@ async fn load_dialogs(ctx: Ctx) {
     }
     merge_chats(&ctx, &all, true);
     ctx.sink.send(Event::Connection(String::new()));
-
-    // Аватарки — в фоне, не больше 4 загрузок одновременно.
-    let sem = Arc::new(Semaphore::new(4));
-    for (chat, photo_id, photo) in photos {
-        let ctx = ctx.clone();
-        let sem = sem.clone();
-        tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire().await else { return };
-            fetch_avatar(&ctx, chat, photo_id, &photo).await;
-        });
-    }
 }
 
-/// Скачать (если нет в кэше) и показать аватарку чата.
-async fn fetch_avatar(ctx: &Ctx, chat: i64, photo_id: i64, photo: &impl Downloadable) {
-    let path = avatar_path(chat, photo_id);
-    if !path.exists() {
-        let tmp = path.with_extension("part");
-        if ctx.client.download_media(photo, &tmp).await.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return;
+/// Аватарка чата: из кэша, а если её там нет — скачать (сразу из нужного DC)
+/// и положить в кэш. Старые аватарки этого чата из кэша удаляются.
+async fn load_avatar(ctx: &Ctx, chat: i64, photo_id: i64) {
+    let Ok(_permit) = ctx.sh.avatars.acquire().await else { return };
+    let key = crate::cache::avatar_key(chat, photo_id);
+    let bytes = match crate::cache::get_or_import(&key, &avatar_path(chat, photo_id)) {
+        Some(b) if !b.is_empty() => b,
+        _ => {
+            let Ok(peer) = ctx.peer_ref(chat).await else { return };
+            let dc = ctx.chat(chat).map(|c| c.photo_dc).filter(|dc| *dc > 0);
+            let f = StoredFile {
+                dc,
+                loc: tl::enums::InputFileLocation::InputPeerPhotoFileLocation(
+                    tl::types::InputPeerPhotoFileLocation { big: false, peer: peer.into(), photo_id },
+                ),
+            };
+            let mut it = ctx.client.iter_download(&f);
+            let mut buf = Vec::new();
+            loop {
+                match it.next().await {
+                    Ok(Some(chunk)) => buf.extend(chunk),
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!("avatar {chat}: {e}");
+                        return;
+                    }
+                }
+            }
+            crate::cache::remove_prefix(&format!("avatar:{chat}:"));
+            crate::cache::put(&key, &buf);
+            buf
         }
-        let _ = std::fs::rename(&tmp, &path);
-    }
-    if let Ok(Some(buf)) =
-        tokio::task::spawn_blocking(move || decode_image(&path, 160, true)).await
-    {
-        ctx.sink.send(Event::Avatar { chat, buf });
+    };
+    if let Ok(Some(px)) = tokio::task::spawn_blocking(move || decode_avatar(&bytes)).await {
+        ctx.sink.send(Event::Avatar { chat, buf: px });
     }
 }
 
@@ -2092,7 +2089,7 @@ async fn set_muted(ctx: &Ctx, chat: i64, muted: bool) {
 
 // ═══════════════════════════ медиа ═══════════════════════════
 
-fn avatar_path(chat: i64, photo_id: i64) -> PathBuf {
+pub fn avatar_path(chat: i64, photo_id: i64) -> PathBuf {
     config::avatar_dir().join(format!("{chat}_{photo_id}.jpg"))
 }
 
@@ -2104,22 +2101,64 @@ pub fn decode_image(path: &Path, max: u32, square: bool) -> Option<SharedPixelBu
         .ok()?
         .decode()
         .ok()?;
-    let img = if square {
-        let side = img.width().min(img.height());
-        let x = (img.width() - side) / 2;
-        let y = (img.height() - side) / 2;
-        img.crop_imm(x, y, side, side).thumbnail(max, max)
-    } else if img.width() > max || img.height() > max {
-        img.thumbnail(max, max)
+    Some(fit_image(img, max, square))
+}
+
+/// Аватарка из байтов файла (квадрат 160 px — исходный размер маленькой аватарки Telegram).
+pub fn decode_avatar(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    Some(fit_image(image::load_from_memory(bytes).ok()?, 160, true))
+}
+
+/// Вписать картинку в `max` px (для `square` — центральный квадрат) и отдать RGBA.
+/// Уменьшение — `fast_image_resize` (SIMD): в разы быстрее `image::thumbnail`.
+/// JPEG (RGB) уменьшается до перевода в RGBA — конвертируется уже маленькая картинка.
+pub fn fit_image(img: image::DynamicImage, max: u32, square: bool) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (img.width(), img.height());
+    let (cx, cy, cw, ch) = if square {
+        let s = w.min(h);
+        ((w - s) / 2, (h - s) / 2, s, s)
     } else {
-        img
+        (0, 0, w, h)
     };
-    let rgba = img.to_rgba8();
-    Some(SharedPixelBuffer::clone_from_slice(
-        rgba.as_raw(),
-        rgba.width(),
-        rgba.height(),
-    ))
+    let scale = (max as f64 / cw.max(ch).max(1) as f64).min(1.0);
+    let dw = ((cw as f64 * scale).round() as u32).max(1);
+    let dh = ((ch as f64 * scale).round() as u32).max(1);
+    let rgba = if (dw, dh) == (w, h) {
+        img.into_rgba8()
+    } else {
+        match img {
+            image::DynamicImage::ImageRgb8(rgb) => {
+                let small = resize_fast(&rgb, (cx, cy, cw, ch), dw, dh);
+                image::DynamicImage::ImageRgb8(small).into_rgba8()
+            }
+            other => resize_fast(&other.into_rgba8(), (cx, cy, cw, ch), dw, dh),
+        }
+    };
+    let (w, h) = rgba.dimensions();
+    SharedPixelBuffer::clone_from_slice(rgba.as_raw(), w, h)
+}
+
+fn resize_fast<P>(
+    src: &image::ImageBuffer<P, Vec<u8>>,
+    (cx, cy, cw, ch): (u32, u32, u32, u32),
+    dw: u32,
+    dh: u32,
+) -> image::ImageBuffer<P, Vec<u8>>
+where
+    P: image::Pixel<Subpixel = u8> + 'static,
+    image::ImageBuffer<P, Vec<u8>>: fast_image_resize::IntoImageView + fast_image_resize::IntoImageViewMut,
+{
+    use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+    let mut dst = image::ImageBuffer::<P, Vec<u8>>::new(dw, dh);
+    let opts = ResizeOptions::new()
+        .crop(cx as f64, cy as f64, cw as f64, ch as f64)
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    if Resizer::new().resize(src, &mut dst, &opts).is_err() {
+        // Запасной путь — обычное уменьшение.
+        let part = image::imageops::crop_imm(src, cx, cy, cw, ch).to_image();
+        dst = image::imageops::thumbnail(&part, dw, dh);
+    }
+    dst
 }
 
 async fn get_media(ctx: &Ctx, chat: i64, id: i32) -> anyhow::Result<Media> {
@@ -2183,7 +2222,7 @@ fn pack_loc(dc: Option<i32>, loc: Option<tl::enums::InputFileLocation>) -> Vec<u
 
 /// Файл по сохранённому адресу: качается сразу из нужного DC, без запроса самого сообщения.
 struct StoredFile {
-    dc: i32,
+    dc: Option<i32>,
     loc: tl::enums::InputFileLocation,
 }
 
@@ -2192,7 +2231,7 @@ impl StoredFile {
         use tl::Deserializable;
         let dc = i32::from_le_bytes(b.get(..4)?.try_into().ok()?);
         let loc = tl::enums::InputFileLocation::from_bytes(b.get(4..)?).ok()?;
-        Some(Self { dc, loc })
+        Some(Self { dc: Some(dc), loc })
     }
 }
 
@@ -2201,7 +2240,7 @@ impl Downloadable for StoredFile {
         Some(self.loc.clone())
     }
     fn dc_id(&self) -> Option<i32> {
-        Some(self.dc)
+        self.dc
     }
 }
 
@@ -2590,4 +2629,53 @@ fn humanize_error(e: &str) -> String {
 
 fn is_rpc_prefix(e: &InvocationError, prefix: &str) -> bool {
     matches!(e, InvocationError::Rpc(r) if r.name.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    #[test]
+    fn fit_image_sizes() {
+        let rgb = |w, h| image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h));
+        let size = |b: slint::SharedPixelBuffer<slint::Rgba8Pixel>| (b.width(), b.height());
+        assert_eq!(size(super::fit_image(rgb(800, 600), 640, false)), (640, 480));
+        assert_eq!(size(super::fit_image(rgb(300, 200), 160, true)), (160, 160));
+        assert_eq!(size(super::fit_image(rgb(100, 50), 640, false)), (100, 50));
+        let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::new(512, 512));
+        assert_eq!(size(super::fit_image(rgba, 192, false)), (192, 192));
+    }
+
+    /// Сколько стоит показ фото в ленте: декод JPEG 800×600 и уменьшение до 640.
+    /// Запуск: `cargo test --release decode_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn decode_cost() {
+        let img = image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 256) as u8])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&img).unwrap();
+        let n = 30;
+        let t = Instant::now();
+        let mut decoded = Vec::new();
+        for _ in 0..n {
+            decoded.push(image::load_from_memory(&jpeg).unwrap());
+        }
+        let decode = t.elapsed() / n;
+        let t = Instant::now();
+        for d in &decoded {
+            let _ = d.thumbnail(640, 640).to_rgba8();
+        }
+        let resize = t.elapsed() / n;
+        let t = Instant::now();
+        for d in decoded {
+            let _ = super::fit_image(d, 640, false);
+        }
+        let fast = t.elapsed() / n;
+        println!(
+            "800x600 JPEG ({} KB): decode {decode:?}, image::thumbnail {resize:?}, fit_image (SIMD) {fast:?}",
+            jpeg.len() / 1024
+        );
+    }
 }
