@@ -41,6 +41,12 @@ thread_local! {
 }
 
 impl Frames {
+    /// Кадры RGBA с премультипликацией (видеостикеры), уже сжатые LZ4.
+    pub fn rgba(w: u32, h: u32, frame_ms: f32, frames: Vec<Vec<u8>>) -> Self {
+        let bytes = frames.iter().map(Vec::len).sum();
+        Self { w, h, fps: 1000.0 / frame_ms.max(1.0), pixels: Pixels::Rgba, frames, bytes }
+    }
+
     /// Кадры видео в NV12 (`w`, `h` чётные), уже сжатые LZ4.
     pub fn nv12(w: u32, h: u32, frame_ms: f32, frames: Vec<Vec<u8>>, bt709: bool) -> Self {
         let bytes = frames.iter().map(Vec::len).sum();

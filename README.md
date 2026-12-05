@@ -32,8 +32,8 @@ and adds the privacy features power users actually want.
   an entire conversation into the local database for instant offline search.
 - ✅ **Read everything** — all chats, groups, channels, mentions and reactions with a single click
   (toolbar or tray menu).
-- 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel; **animated stickers play right in
-  the chat** (rendered once, replayed from a compressed frame cache).
+- 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel; **animated (TGS) and video (WebM)
+  stickers play right in the chat** (rendered once, replayed from a compressed frame cache).
 - 🎬 **GIFs play in the chat** (decoded once by the Windows video engine, replayed from a frame cache);
   videos show a preview with the duration.
 - 🎤 **Voice messages play in the chat** — waveform, seeking, and 1.5× / 2× speed that keeps the
@@ -51,7 +51,7 @@ and adds the privacy features power users actually want.
 | UI | [Slint](https://slint.dev) — ahead-of-time compiled UI, virtualized lists; a fast software renderer by default (~50 MB RAM), OpenGL optional |
 | Storage | SQLite in WAL mode with a separate read connection and FTS5 full-text search |
 | Concurrency | tokio — network and disk never block the UI; updates are coalesced into batches |
-| Media | ThorVG for animated stickers; Media Foundation (built into Windows, GPU decoding) for GIFs; a pure-Rust audio stack for voice messages (Opus, time-stretch, WASAPI) |
+| Media | ThorVG for animated stickers; pure-Rust VP9 for video stickers; Media Foundation (built into Windows, GPU decoding) for GIFs; a pure-Rust audio stack for voice messages (Opus, time-stretch, WASAPI) |
 | Allocator | mimalloc |
 | Build | Rust 2024, fat LTO, single codegen unit |
 
@@ -73,7 +73,7 @@ Voice messages decode at **~1000× real time** and are played straight from the 
 decoded audio is never kept in memory, and the audio device is only open while something is playing.
 
 Performance work is ongoing — see the [roadmap](docs/ROADMAP.md) for the speed budgets
-and what comes next (video, video stickers, albums, formatting, reactions).
+and what comes next (round video messages, albums, the media viewer, formatting, reactions).
 
 ## Getting started
 
@@ -129,8 +129,7 @@ online before the client sends the offline status.
 - A deleted message can only be shown if the client received it before deletion
   (it was running or had seen that chat earlier).
 - Secret chats and calls are not supported (grammers doesn't implement them).
-- Videos open in the system player for now (in-app playback with sound comes with the media viewer);
-  video stickers (WebM) show their emoji.
+- Videos open in the system player for now (in-app playback with sound comes with the media viewer).
 - Voice messages stop when you switch to another chat (there is no mini player yet).
 - New accounts can only be registered in the official app.
 
@@ -166,6 +165,7 @@ src/
   anim.rs     — animated stickers: ThorVG rendering, LZ4 frame cache
   audio.rs    — voice messages: Ogg Opus decoding, WSOLA time-stretch, WASAPI output
   video.rs    — GIFs: Media Foundation decoding to NV12 frames
+  webm.rs     — video stickers: WebM reader, VP9 + alpha decoding (vp9dec)
   background.rs — window background pre-rendered per window size
   cache.rs    — SQLite cache for small files (emoji, avatars)
   loader.rs   — background avatar loading

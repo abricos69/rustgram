@@ -13,6 +13,9 @@ pub const VOICES: i64 = 1007;
 /// Чат с GIF и видео.
 pub const VIDEOS: i64 = 1008;
 
+/// Видеостикер для демо: WebM VP9 с прозрачностью, 512×512, 2 с, 40 КБ.
+const DEMO_WEBM: &[u8] = include_bytes!("../assets/demo-sticker.webm");
+
 /// GIF для демо: MP4 H.264 без звука, как у Telegram (3 с, 320×240, 40 КБ).
 const DEMO_GIF: &[u8] = include_bytes!("../assets/demo-gif.mp4");
 
@@ -145,6 +148,9 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(VIDEOS, 2).is_none() {
             store.upsert_chats(&[seed_videos(store)]);
         }
+        if store.get_message(STICKERS, 10).is_none() {
+            store.upsert_chats(&[seed_stickers(store)]);
+        }
         let chats = store.load_chats();
         seed_avatars(&chats);
         return chats;
@@ -223,7 +229,7 @@ const CHANNEL_BASE: i64 = -1_000_000_100_000;
 /// (в демо нет сети, поэтому файлы кладутся заранее).
 fn seed_stickers(store: &Store) -> ChatRow {
     let emoji = ["🎉", "🚀", "😎", "🔥", "👍", "❤️", "🥳", "✨"];
-    let mut msgs = vec![msg(STICKERS, 1, false, "Стикеры", 900, "Анимированные стикеры играют прямо в ленте 👇")];
+    let mut msgs = vec![msg(STICKERS, 1, false, "Стикеры", 900, "Анимированные (TGS) и видеостикеры (WebM) играют прямо в ленте 👇")];
     for (i, e) in emoji.iter().enumerate() {
         let id = 2 + i as i32;
         let mut m = msg(STICKERS, id, i % 2 == 1, if i % 2 == 1 { "Вы" } else { "Стикеры" }, 800 - i as i64 * 20, "");
@@ -234,6 +240,21 @@ fn seed_stickers(store: &Store) -> ChatRow {
         let path = crate::tg::media_cache_path(STICKERS, id, MediaKind::AnimatedSticker);
         if !path.exists() {
             let _ = std::fs::write(path, crate::anim::gzip(crate::anim::demo_lottie(i as u32).as_bytes()));
+        }
+        msgs.push(m);
+    }
+    // Видеостикеры (WebM): кадры декодирует vp9dec, прозрачность — второй поток VP9.
+    for (n, e) in ["🔵", "🟠"].iter().enumerate() {
+        let id = 10 + n as i32;
+        let out = n == 1;
+        let mut m = msg(STICKERS, id, out, if out { "Вы" } else { "Стикеры" }, 600 - n as i64 * 20, "");
+        m.media_kind = MediaKind::VideoSticker;
+        m.media_desc = (*e).into();
+        m.media_w = 512;
+        m.media_h = 512;
+        let path = crate::tg::media_cache_path(STICKERS, id, MediaKind::VideoSticker);
+        if !path.exists() {
+            let _ = std::fs::write(path, DEMO_WEBM);
         }
         msgs.push(m);
     }

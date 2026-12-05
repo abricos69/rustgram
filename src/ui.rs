@@ -325,17 +325,22 @@ impl FeedModel {
 
 /// Размер стикера в ленте, логические пиксели.
 pub const STICKER: f32 = 180.0;
-/// Сколько памяти могут занимать сжатые кадры анимаций открытого чата.
+/// Сколько памяти могут занимать сжатые кадры анимаций (всех чатов).
 const ANIM_BUDGET: usize = 64 << 20;
 
-/// Кадры анимированных стикеров открытого чата. Живут вне состояния `Ui`:
+/// Кадры анимаций (стикеры, видеостикеры, GIF). Живут вне состояния `Ui`:
 /// их читает Slint прямо во время отрисовки (`anim-frame`), а в этот момент
 /// состояние `Ui` может быть занято.
+///
+/// Кэш общий для всех чатов: при возврате в чат стикеры не рендерятся заново
+/// (видеостикер — это ~0,2 с процессора). При переполнении первыми уходят
+/// кадры других чатов, затем самые старые.
 #[derive(Default)]
 struct AnimStore {
+    /// Открытый чат: кадры ищутся по (чат, сообщение).
     chat: i64,
-    map: HashMap<i32, Arc<crate::anim::Frames>>,
-    order: Vec<i32>,
+    map: HashMap<(i64, i32), Arc<crate::anim::Frames>>,
+    order: Vec<(i64, i32)>,
     bytes: usize,
 }
 
@@ -345,25 +350,25 @@ thread_local! {
     static ANIM_CALLS: Cell<(u32, Duration)> = const { Cell::new((0, Duration::ZERO)) };
 }
 
-/// Сменился открытый чат: кадры прежнего больше не нужны.
-fn anims_reset(chat: i64) {
-    ANIMS.with(|a| *a.borrow_mut() = AnimStore { chat, ..Default::default() });
+/// Сменился открытый чат (кадры остаются в кэше).
+fn anims_open(chat: i64) {
+    ANIMS.with(|a| a.borrow_mut().chat = chat);
 }
 
 fn anims_insert(chat: i64, id: i32, frames: Arc<crate::anim::Frames>) {
     ANIMS.with(|a| {
         let mut a = a.borrow_mut();
-        if a.chat != chat {
-            return;
-        }
+        let key = (chat, id);
         a.bytes += frames.bytes;
-        if let Some(old) = a.map.insert(id, frames) {
+        if let Some(old) = a.map.insert(key, frames) {
             a.bytes -= old.bytes;
-        } else {
-            a.order.push(id);
+            a.order.retain(|k| *k != key);
         }
+        a.order.push(key);
         while a.bytes > ANIM_BUDGET && a.order.len() > 1 {
-            let victim = a.order.remove(0);
+            let open = a.chat;
+            let pos = a.order.iter().position(|k| k.0 != open).unwrap_or(0);
+            let victim = a.order.remove(pos);
             if let Some(f) = a.map.remove(&victim) {
                 a.bytes -= f.bytes;
             }
@@ -371,8 +376,12 @@ fn anims_insert(chat: i64, id: i32, frames: Arc<crate::anim::Frames>) {
     });
 }
 
+/// Число кадров и длительность кадра анимации сообщения открытого чата.
 fn anim_info(id: i32) -> Option<(i32, i32)> {
-    ANIMS.with(|a| a.borrow().map.get(&id).map(|f| (f.len() as i32, f.frame_ms())))
+    ANIMS.with(|a| {
+        let a = a.borrow();
+        a.map.get(&(a.chat, id)).map(|f| (f.len() as i32, f.frame_ms()))
+    })
 }
 
 // ═══════════════════════════ кэш картинок ═══════════════════════════
@@ -766,6 +775,7 @@ fn run_bench() {
     use crate::{demo, perf};
     let step = Rc::new(std::cell::Cell::new(0u32));
     let phase = Rc::new(std::cell::Cell::new((0.0f64, Instant::now())));
+    let started = Rc::new(std::cell::Cell::new(false));
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -830,7 +840,16 @@ fn run_bench() {
                     perf::rss_mb()
                 );
                 with_ui(|u| u.demo_open(demo::STICKERS));
-                phase.set((perf::cpu_ms(), Instant::now()));
+            }
+            // Замер проигрывания начинается, когда все видимые стикеры отрисованы
+            // (разовый рендер — отдельно, в anim.render / webm.render).
+            92..=110 if !started.get() => {
+                let pending = with_ui(|u| u.anims_pending()).unwrap_or(0);
+                if pending == 0 || n == 110 {
+                    started.set(true);
+                    ANIM_CALLS.with(|c| c.set((0, Duration::ZERO)));
+                    phase.set((perf::cpu_ms(), Instant::now()));
+                }
             }
             // Чат со стикерами: кадры рендерятся один раз, дальше только проигрываются.
             121 => {
@@ -1042,7 +1061,10 @@ fn register_callbacks(app: &App<'_>) {
     app.on_anim_frame(|id, frame| {
         let t = crate::perf::enabled().then(Instant::now);
         let img = ANIMS
-            .with(|a| a.borrow().map.get(&id).and_then(|f| f.image(frame.max(0) as usize)))
+            .with(|a| {
+                let a = a.borrow();
+                a.map.get(&(a.chat, id)).and_then(|f| f.image(frame.max(0) as usize))
+            })
             .unwrap_or_default();
         if let Some(t) = t {
             ANIM_CALLS.with(|c| {
@@ -1794,7 +1816,7 @@ impl Ui {
         // видимые картинки запросятся заново (из кэша на диске — мгновенно).
         self.image_requested.clear();
         self.thumbs.borrow_mut().clear();
-        anims_reset(0);
+        anims_open(0);
         self.update_anim_active();
         self.voice_stop();
         self.reply_to = None;
@@ -1816,7 +1838,7 @@ impl Ui {
         }
         self.close_chat();
         self.open = Some(id);
-        anims_reset(id);
+        anims_open(id);
         self.update_anim_active();
         self.detached = at.is_some();
         self.older_pending = false;
@@ -1909,7 +1931,7 @@ impl Ui {
         let key = (m.chat_id, m.id);
         let image = self.images.get(&key);
         let has_image = m.media_kind.is_inline_image();
-        let anim = if matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::Gif) {
+        let anim = if matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::VideoSticker | MediaKind::Gif) {
             anim_info(m.id)
         } else {
             None
@@ -2078,8 +2100,26 @@ impl Ui {
     }
 
     /// Тикер анимаций идёт, только если в открытом чате есть анимации и окно видно.
+    /// Сколько запрошенных анимаций открытого чата ещё не отрисовано (для замеров).
+    fn anims_pending(&self) -> usize {
+        let Some(chat) = self.open else { return 0 };
+        self.image_requested
+            .iter()
+            .filter(|(c, id)| {
+                *c == chat
+                    && anim_info(*id).is_none()
+                    && self.find(*id).is_some_and(|m| {
+                        matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::VideoSticker | MediaKind::Gif)
+                    })
+            })
+            .count()
+    }
+
     fn update_anim_active(&self) {
-        let any = ANIMS.with(|a| !a.borrow().map.is_empty());
+        let any = ANIMS.with(|a| {
+            let a = a.borrow();
+            a.map.keys().any(|k| k.0 == a.chat)
+        });
         let on = any && self.visible && !self.minimized;
         if self.app().get_anim_active() != on {
             self.app().set_anim_active(on);
@@ -2111,6 +2151,10 @@ impl Ui {
                         sink.send(Event::Image { chat, id, buf });
                     }
                 });
+            }
+            if kind == MediaKind::VideoSticker {
+                self.image_requested.insert(key);
+                crate::video::render_sticker(chat, id, tg::media_cache_path(chat, id, kind), px, self.sink.clone());
             }
             // В демо нет сети: анимированные стикеры лежат в кэше заранее.
             if kind == MediaKind::AnimatedSticker {
@@ -2650,8 +2694,8 @@ impl Ui {
     fn open_file(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
         let Some(m) = self.find(id).cloned() else { return };
-        // Анимированный стикер играет в ленте; внешней программы для TGS нет.
-        if m.media_kind == MediaKind::AnimatedSticker {
+        // Анимированные и видеостикеры играют в ленте.
+        if matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::VideoSticker) {
             return;
         }
         // Фото открываем во встроенном просмотрщике.

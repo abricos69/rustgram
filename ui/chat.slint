@@ -87,13 +87,14 @@ component MediaView inherits Rectangle {
         height: parent.height;
         image-fit: cover;
     }
-    if !root.m.image-loaded && root.m.media-kind == 9: Text {
+    // Анимированный или видеостикер ещё не готов (или не отрисовался) — его эмодзи.
+    if !root.m.image-loaded && (root.m.media-kind == 9 || root.m.media-kind == 11): Text {
         text: root.m.media-title;
         font-size: 64px;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
+    if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9 && root.m.media-kind != 11: Image {
         source: @image-url("icons/tg/image.svg");
         width: 40px;
         colorize: #ffffff40;
@@ -685,12 +686,6 @@ component Bubble inherits VerticalLayout {
                             frame: root.frame;
                             sticker: root.sticker;
                         }
-                    }
-
-                    if root.m.media-kind == 11: Text {
-                        text: root.m.media-title;
-                        font-size: 64px;
-                        horizontal-alignment: center;
                     }
 
                     if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 5 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10 && root.m.media-kind != 11: MediaRow {

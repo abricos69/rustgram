@@ -2132,6 +2132,7 @@ pub fn media_cache_path(chat: i64, id: i32, kind: MediaKind) -> PathBuf {
     let ext = match kind {
         MediaKind::Sticker => "webp",
         MediaKind::AnimatedSticker => "tgs",
+        MediaKind::VideoSticker => "webm",
         MediaKind::Voice => "ogg",
         // GIF — это MP4 без звука; у видео в кэше лежит только превью (JPEG).
         MediaKind::Gif => "mp4",
@@ -2384,6 +2385,11 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
         crate::video::decode_gif(chat, id, cache, w, h, ctx.sink.clone());
         return;
     }
+    if row.media_kind == MediaKind::VideoSticker {
+        let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
+        crate::video::render_sticker(chat, id, cache, px, ctx.sink.clone());
+        return;
+    }
     if row.media_kind == MediaKind::AnimatedSticker {
         let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
         let frames = tokio::task::spawn_blocking(move || {
@@ -2392,7 +2398,7 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
         .await;
         match frames {
             Ok(Some(frames)) => ctx.sink.send(Event::Anim { chat, id, frames: Arc::new(frames) }),
-            _ => log::warn!("sticker {chat}/{id}: TGS не отрисовался"),
+            _ => log::warn!("sticker {chat}/{id}: стикер не отрисовался"),
         }
         return;
     }

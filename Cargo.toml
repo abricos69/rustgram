@@ -56,6 +56,9 @@ windows = { version = "0.62.2", features = [
 ] }
 # NV12 → RGB для кадров GIF/видео: SIMD (AVX2/SSE), в 19 раз быстрее простого цикла.
 yuvutils-rs = { version = "0.8.3", default-features = false, features = ["avx", "sse"] }
+# Видеостикеры (WebM VP9 с прозрачностью): чистый Rust, без зависимостей, побитово как libvpx
+# и самый быстрый из пяти проверенных (кадр 512×512 с альфой ~1,1 мс). WebM разбираем сами (src/webm.rs).
+vp9dec = "0.2.0"
 
 [build-dependencies]
 slint-build = "1.19.1"

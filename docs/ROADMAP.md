@@ -13,9 +13,11 @@ Effort: **S** — under an hour, **M** — a few hours, **L** — a day or more.
 2. **Measure from day one.** Benchmarks and profiling come first, not last: without numbers there is no way
    to find a bottleneck or notice a regression.
 3. **Video is split by codec.** Media Foundation handles MP4 (H.264/HEVC: GIFs, videos, round video messages)
-   with hardware decoding and zero added binary size. Video stickers (WebM VP9 with transparency) go through
-   libvpx: the Windows VP9 decoder is a Microsoft Store extension that may be missing and does not appear
-   to decode the alpha channel. **GIFs are decoded once, not on every loop:** even with hardware decoding the
+   with hardware decoding and zero added binary size. Video stickers (WebM VP9 with transparency) are decoded
+   in pure Rust by `vp9dec`: the Windows VP9 decoder is a Microsoft Store extension that may be missing and
+   does not decode the alpha channel. `vp9dec` replaced the planned libvpx (C): of five pure-Rust VP9
+   decoders tested on a 512×512 sticker with alpha, all were bit-exact with libvpx and `vp9dec` was the
+   fastest (~1.1 ms per frame, color and alpha) and the cheapest in CPU cycles. **GIFs are decoded once, not on every loop:** even with hardware decoding the
    Media Foundation pipeline costs ~1–2 ms of CPU per frame, so a looping GIF goes through the same frame
    cache as stickers (NV12, LZ4), and replaying it costs ~0.13 ms per frame.
 4. **Voice messages in pure Rust.** symphonia does not decode Opus natively (only through a libopus adapter),
@@ -95,7 +97,7 @@ so it under-reported light loads.
 |---|---|
 | Render all frames of a sticker (once, in the background) | **3–13 ms** |
 | Serve one frame to the UI (LZ4 decompression) | **~0.09 ms** |
-| CPU while 4 stickers play at 30 fps | **+6.5–7% of one core** over idle (was about twice that before the pre-rendered background) |
+| CPU while 4 stickers play at 30 fps | **+6–7% of one core** over idle, the same for TGS and video stickers (was about twice that before the pre-rendered background) |
 | Memory for stickers | **+3 MB** |
 | Decode a voice message (Opus) | **~1000× real time** — 11 s of audio in 11 ms (`opus-decoder` needed 1.9 s) |
 | CPU while a voice message plays at 1× | **≈ idle** (0.9% of one core in total; the WASAPI stream itself costs ~0.13%) |
@@ -106,6 +108,8 @@ so it under-reported light loads.
 | Serve one GIF frame to the UI (LZ4 + NV12 → RGB) | **~0.13 ms** (NV12 → RGB itself 0.02 ms with `yuvutils-rs`, 0.4 ms with a plain loop) |
 | CPU while 2 GIFs play at 25 fps | **+3.6% of one core** over idle — mostly drawing; decoding on every loop would cost 1–2 ms per frame |
 | Memory for GIFs / binary size | **~5 MB** per 3-second 320×240 GIF in the frame cache, plus ~14 MB once Media Foundation is loaded / **+80 KB** |
+| Render a video sticker once (WebM VP9 + alpha, 512×512, 60 frames → 180 px) | **120–180 ms** in the background, one sticker at a time; ~0.6 MB of frames. The animation cache is shared by all chats, so going back to a chat does not render its stickers again |
+| Binary size for video stickers | **+0.56 MB** (`vp9dec`) instead of libvpx and its configure/nasm build |
 
 | Item | How | Status |
 |---|---|---|
@@ -114,7 +118,7 @@ so it under-reported light loads.
 | Animated stickers (TGS) | gzip via `flate2` + `zlib-rs` 🦀; rendering with **ThorVG 1.1** ⚙️ (`thorvg-sys`, Lottie loader only, compiled from vendored sources with `cc` — no cmake). Chosen over rlottie: newer, faster, full Lottie spec. Stickers load by visibility and play at 30 fps | ✅ |
 | Animated emoji | Same pipeline as stickers | ⏳ |
 | Loop setting | Like Telegram's "Loop animated stickers": play once and stop to save CPU | ⏳ optional |
-| Video stickers and video emoji (WebM VP9 with alpha) | `matroska-demuxer` 🦀 + **libvpx** ⚙️ (C, builds with gcc) decoding both the color stream and the alpha stream (BlockAdditional). Frames go into the same frame cache | ⏳ M |
+| **Video stickers (WebM VP9 with alpha)** | Our own minimal WebM/EBML reader (`matroska-demuxer` does not expose `BlockAdditional`, where the alpha stream lives) → two **`vp9dec`** 🦀 decoders, color and alpha → YUV + alpha → premultiplied RGBA with `yuvutils-rs` → `fast_image_resize` to display size → the same LZ4 frame cache and 30 fps ticker as TGS. Rendered once per sticker; an undecodable sticker shows its emoji. Video emoji arrive with custom emoji (Stage 2) on the same path | ✅ |
 | **GIFs (MP4 H.264/HEVC)** | **Media Foundation** ⚙️ through the `windows` crate (already in the tree via `cpal`): no DLLs, no FFmpeg. The Windows video processor scales straight to display size and outputs NV12; sources above 720p decode on the GPU (D3D11/DXVA — 8× less CPU than software at 720p), smaller ones in software (faster wall time). Each GIF is decoded **once** into the shared frame cache (NV12 + LZ4, 1.5 bytes per pixel, 32 MB cap per clip — longer clips drop frames), then plays through the 30 fps animation ticker like a sticker; NV12 → RGB with `yuvutils-rs` 🦀 (AVX2). Loads and plays by visibility; "Play GIFs automatically" can be turned off. Windows N editions lack the codec — suggest the Media Feature Pack there | ✅ |
 | Videos in the feed | A preview from the message itself (stripped thumbnail, then the ~320 px JPEG thumbnail through the image loader — the video file is not downloaded) with ▶ and the duration. A click downloads the file and opens it in the system player until in-app playback with sound arrives with the media viewer | ✅ |
 | **Voice messages** | `ogg` 🦀 → **`opus1`** 🦀 → `wsola` 🦀 (pitch-preserving 1.5×/2×) → `cpal` 🦀 (WASAPI). The file (tens of KB) is split into Opus packets in memory and decoded inside the audio callback 20 ms at a time — decoded audio is never stored, seeking jumps to a packet. Each clip decodes at its own bandwidth (16/24 kHz, from the packets' TOC byte) and Windows resamples it (`AUTOCONVERTPCM`, default-quality SRC), so no `rubato`. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file; the file downloads on the first click from the stored location. The audio device is open only while playing (+5 s after a pause). The next voice message plays automatically; "listened" is sent only outside ghost mode. `opus-decoder` was rejected: it computes the CELT FFT as an O(N²) DFT and runs 185× slower | ✅ |
@@ -193,7 +197,7 @@ so it under-reported light loads.
 | Frame compression | lz4_flex | 🦀 ✅ |
 | gzip (TGS, wallpapers) | flate2 + zlib-rs | 🦀 |
 | Lottie (TGS) | ThorVG (`thorvg-sys`) | ⚙️ ✅ |
-| VP9 + alpha (video stickers) | matroska-demuxer + libvpx | 🦀 + ⚙️ |
+| VP9 + alpha (video stickers) | own WebM reader + vp9dec | 🦀 ✅ |
 | H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 ✅ |
 | Opus (voice) | ogg + opus1 | 🦀 ✅ |
 | Audio | cpal + wsola (resampling by Windows) | 🦀 ✅ |
@@ -204,13 +208,13 @@ so it under-reported light loads.
 **Deliberately avoided:** FFmpeg (tens of megabytes of DLLs and slow builds), GStreamer, WebView.
 Skia only if Stage 0 benchmarks show a gain worth the extra size and build complexity.
 
-**Revisited every six months:** pure-Rust Lottie (`velato`, `rasterlottie`) and VP9 decoders — once a
-complete replacement exists, ThorVG and libvpx go away.
+**Revisited every six months:** pure-Rust Lottie (`velato`, `rasterlottie`) — once a complete replacement
+exists, ThorVG goes away.
 
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. ~~Animation engine → TGS → voice → GIF and video previews~~ ✅ → WebM → round videos → albums → media viewer.
+2. ~~Animation engine → TGS → voice → GIF and video previews → WebM stickers~~ ✅ → round videos → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 
@@ -222,5 +226,5 @@ complete replacement exists, ThorVG and libvpx go away.
 - [opus-decoder — pure-Rust Opus](https://docs.rs/crate/opus-decoder/0.1.1/source/README.md)
 - [wsola — pure-Rust time stretching](https://docs.rs/crate/wsola/0.1.0)
 - [rasterlottie — Lottie subset](https://docs.rs/crate/rasterlottie/0.2.0/source/README.md), [velato — Lottie for vello](https://docs.rs/crate/velato/0.11.0)
-- [vpx-rs — libvpx bindings](https://lib.rs/crates/vpx-rs)
+- [vp9dec — clean-room pure-Rust VP9 decoder](https://crates.io/crates/vp9dec)
 - [Firefox: VP9 on Windows needs the Store extension](https://bugzilla.mozilla.org/show_bug.cgi?id=1757823), [Blender: native VP9 decoders drop alpha](https://developer.blender.org/T80769)

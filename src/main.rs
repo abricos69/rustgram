@@ -21,6 +21,7 @@ mod thumb;
 mod tg;
 mod ui;
 mod video;
+mod webm;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};

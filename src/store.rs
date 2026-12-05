@@ -89,7 +89,7 @@ pub enum MediaKind {
     AnimatedSticker = 9,
     /// Звонок: `media_desc` — заголовок, `media_w` — длительность (с), `media_h` = 1 — пропущен.
     Call = 10,
-    /// Видеостикер (WebM VP9): пока показываем эмодзи.
+    /// Видеостикер (WebM VP9 с прозрачностью): играет, как анимированный.
     VideoSticker = 11,
 }
 
@@ -112,7 +112,10 @@ impl MediaKind {
     }
     /// Показывается картинкой прямо в ленте (у видео — превью, GIF играет).
     pub fn is_inline_image(self) -> bool {
-        matches!(self, Self::Photo | Self::Sticker | Self::AnimatedSticker | Self::Gif | Self::Video)
+        matches!(
+            self,
+            Self::Photo | Self::Sticker | Self::AnimatedSticker | Self::VideoSticker | Self::Gif | Self::Video
+        )
     }
     /// Стикер (статичный или анимированный): без «пузыря», размер до 180 px.
     pub fn is_sticker(self) -> bool {

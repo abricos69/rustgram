@@ -11,6 +11,8 @@
 //! Источники больше 720p декодирует видеочип (D3D11): программно такой кадр
 //! стоит в 8 раз больше процессора. Меньшие — программно: так быстрее по
 //! времени (нет ожидания видеочипа на каждом кадре).
+//!
+//! В той же очереди отрисовываются видеостикеры (`webm.rs`): по одному.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -36,13 +38,20 @@ const CLIP_BUDGET: usize = 32 << 20;
 /// Частота проигрывания — как у стикеров.
 const MAX_FPS: f32 = crate::anim::MAX_FPS;
 
-/// Задание: GIF сообщения `id` из файла `path`, вписать в `max_w`×`max_h` физических пикселей.
+/// Что декодировать.
+enum Kind {
+    /// GIF: вписать в `max_w`×`max_h` физических пикселей.
+    Gif { max_w: u32, max_h: u32 },
+    /// Видеостикер (WebM VP9): квадрат `px`×`px`.
+    Sticker { px: u32 },
+}
+
+/// Задание: медиа сообщения `id` из файла `path`.
 struct Job {
     chat: i64,
     id: i32,
     path: PathBuf,
-    max_w: u32,
-    max_h: u32,
+    kind: Kind,
 }
 
 struct Queue {
@@ -56,6 +65,17 @@ static QUEUE: OnceLock<Arc<Queue>> = OnceLock::new();
 /// Задания обрабатываются по одному, последние запрошенные — первыми
 /// (строки, которые появились на экране только что).
 pub fn decode_gif(chat: i64, id: i32, path: PathBuf, max_w: u32, max_h: u32, sink: EventSink) {
+    enqueue(Job { chat, id, path, kind: Kind::Gif { max_w, max_h } }, sink);
+}
+
+/// Отрисовать видеостикер в фоне — в той же очереди, что и GIF: декодер VP9
+/// сам распараллеливает кадр, а несколько стикеров одновременно только
+/// мешали бы друг другу.
+pub fn render_sticker(chat: i64, id: i32, path: PathBuf, px: u32, sink: EventSink) {
+    enqueue(Job { chat, id, path, kind: Kind::Sticker { px } }, sink);
+}
+
+fn enqueue(job: Job, sink: EventSink) {
     let q = QUEUE.get_or_init(|| {
         let q = Arc::new(Queue { jobs: Mutex::new(Vec::new()), cv: Condvar::new() });
         let worker = q.clone();
@@ -63,15 +83,16 @@ pub fn decode_gif(chat: i64, id: i32, path: PathBuf, max_w: u32, max_h: u32, sin
         q
     });
     let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    jobs.retain(|j| (j.chat, j.id) != (chat, id));
-    jobs.push(Job { chat, id, path, max_w, max_h });
+    jobs.retain(|j| (j.chat, j.id) != (job.chat, job.id));
+    jobs.push(job);
     q.cv.notify_one();
 }
 
 fn run(q: Arc<Queue>, sink: EventSink) {
-    if !startup() {
-        log::warn!("video: Media Foundation недоступен");
-        return;
+    // Media Foundation нужен только для GIF; видеостикеры декодируются без него.
+    let mf = startup();
+    if !mf {
+        log::warn!("video: Media Foundation недоступен — GIF не будут играть");
     }
     let mut hw = Hw::Untried;
     loop {
@@ -84,10 +105,20 @@ fn run(q: Arc<Queue>, sink: EventSink) {
                 jobs = q.cv.wait(jobs).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let _span = crate::perf::Span::new("gif.decode", job.id as usize);
-        match decode_clip(&job.path, job.max_w, job.max_h, &mut hw) {
+        let frames = match job.kind {
+            Kind::Gif { max_w, max_h } if mf => {
+                let _span = crate::perf::Span::new("gif.decode", job.id as usize);
+                decode_clip(&job.path, max_w, max_h, &mut hw).map_err(|e| e.to_string())
+            }
+            Kind::Gif { .. } => Err("Media Foundation недоступен".into()),
+            Kind::Sticker { px } => std::fs::read(&job.path)
+                .ok()
+                .and_then(|data| crate::webm::render_webm(&data, px))
+                .ok_or_else(|| "видеостикер не декодировался".to_string()),
+        };
+        match frames {
             Ok(frames) => sink.send(Event::Anim { chat: job.chat, id: job.id, frames: Arc::new(frames) }),
-            Err(e) => log::warn!("gif {}/{}: {e}", job.chat, job.id),
+            Err(e) => log::warn!("media {}/{}: {e}", job.chat, job.id),
         }
     }
 }
