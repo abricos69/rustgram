@@ -224,6 +224,15 @@ export component SettingsView inherits Rectangle {
                         toggled => { App.settings-changed(); }
                     }
                     ToggleRow {
+                        title: "Проигрывать GIF автоматически";
+                        subtitle: "Иначе — по нажатию";
+                        icon: @image-url("icons/tg/gifs.svg");
+                        has-icon: true;
+                        icon-bg: #2196f3;
+                        checked <=> App.autoplay-gifs;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
                         title: "Аппаратное ускорение (GPU)";
                         subtitle: "Плавнее на больших экранах, но +70 МБ памяти. После перезапуска";
                         icon: @image-url("icons/tg/fullscreen.svg");

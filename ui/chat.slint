@@ -69,6 +69,74 @@ component MediaRow inherits Rectangle {
     }
 }
 
+/// Картинка сообщения: фото, стикер, GIF (играет кадрами) или превью видео
+/// с кнопкой ▶ и длительностью. Пока не загружено — размытое превью.
+component MediaView inherits Rectangle {
+    in property <MessageItem> m;
+    in property <int> frame;
+    in property <bool> sticker;
+    if root.m.image-loaded: Image {
+        source: root.m.anim ? App.anim-frame(root.m.id, root.frame) : root.m.image;
+        width: parent.width;
+        height: parent.height;
+        image-fit: root.sticker ? contain : cover;
+    }
+    if !root.m.image-loaded && root.m.has-thumb: Image {
+        source: root.m.thumb;
+        width: parent.width;
+        height: parent.height;
+        image-fit: cover;
+    }
+    if !root.m.image-loaded && root.m.media-kind == 9: Text {
+        text: root.m.media-title;
+        font-size: 64px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
+        source: @image-url("icons/tg/image.svg");
+        width: 40px;
+        colorize: #ffffff40;
+    }
+    // GIF: метка в углу; видео: кнопка ▶ и длительность (или «Загрузка…»).
+    if root.m.media-kind == 7 || root.m.media-kind == 2: Rectangle {
+        x: 8px;
+        y: 8px;
+        width: badge.preferred-width + 14px;
+        height: 20px;
+        border-radius: 10px;
+        background: #00000080;
+        badge := Text {
+            text: root.m.media-kind == 7 ? "GIF" : root.m.downloading && root.m.image-loaded ? "Загрузка…" : root.m.media-title;
+            color: white;
+            font-size: 11.5px;
+            font-weight: root.m.media-kind == 7 ? 700 : 400;
+        }
+    }
+    if root.m.media-kind == 2: Rectangle {
+        width: 50px;
+        height: 50px;
+        border-radius: 25px;
+        background: #00000080;
+        Image {
+            x: (parent.width - self.width) / 2 + 2px;
+            width: 22px;
+            colorize: white;
+            source: @image-url("icons/tg/play_filled.svg");
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if root.m.image-loaded {
+                App.open-file(root.m.id);
+            } else {
+                App.load-image(root.m.id);
+            }
+        }
+    }
+}
+
 /// Голосовое: кнопка, волна (клик по ней — перемотка), время и скорость.
 component VoiceRow inherits Rectangle {
     in property <MessageItem> m;
@@ -517,38 +585,10 @@ component Bubble inherits VerticalLayout {
                     width: root.m.img-w;
                     height: root.m.img-h;
                     background: root.bare ? transparent : #00000030;
-                    if root.m.image-loaded: Image {
-                        source: root.m.anim ? App.anim-frame(root.m.id, root.frame) : root.m.image;
-                        width: parent.width;
-                        height: parent.height;
-                        image-fit: root.sticker ? contain : cover;
-                    }
-                    if !root.m.image-loaded && root.m.has-thumb: Image {
-                        source: root.m.thumb;
-                        width: parent.width;
-                        height: parent.height;
-                        image-fit: cover;
-                    }
-                    if !root.m.image-loaded && root.m.media-kind == 9: Text {
-                        text: root.m.media-title;
-                        font-size: 64px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
-                        source: @image-url("icons/tg/image.svg");
-                        width: 40px;
-                        colorize: #ffffff40;
-                    }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            if root.m.image-loaded {
-                                App.open-file(root.m.id);
-                            } else {
-                                App.load-image(root.m.id);
-                            }
-                        }
+                    MediaView {
+                        m: root.m;
+                        frame: root.frame;
+                        sticker: root.sticker;
                     }
                     Rectangle {
                         x: parent.width - self.width - 6px;
@@ -640,38 +680,10 @@ component Bubble inherits VerticalLayout {
                         border-radius: 12px;
                         clip: true;
                         background: root.sticker ? transparent : #00000030;
-                        if root.m.image-loaded: Image {
-                            source: root.m.anim ? App.anim-frame(root.m.id, root.frame) : root.m.image;
-                            width: parent.width;
-                            height: parent.height;
-                            image-fit: root.sticker ? contain : cover;
-                        }
-                        if !root.m.image-loaded && root.m.has-thumb: Image {
-                            source: root.m.thumb;
-                            width: parent.width;
-                            height: parent.height;
-                            image-fit: cover;
-                        }
-                        if !root.m.image-loaded && root.m.media-kind == 9: Text {
-                            text: root.m.media-title;
-                            font-size: 64px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
-                            source: @image-url("icons/tg/image.svg");
-                            width: 40px;
-                            colorize: #ffffff40;
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                if root.m.image-loaded {
-                                    App.open-file(root.m.id);
-                                } else {
-                                    App.load-image(root.m.id);
-                                }
-                            }
+                        MediaView {
+                            m: root.m;
+                            frame: root.frame;
+                            sticker: root.sticker;
                         }
                     }
 

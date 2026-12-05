@@ -1272,15 +1272,10 @@ fn classify_media(m: &Message) -> (MediaKind, String, i32, i32, i64) {
                 if d.is_animated() {
                     (MediaKind::Gif, name.unwrap_or_else(|| "GIF".into()), w, h, size)
                 } else {
-                    let dur = d.duration().unwrap_or(0.0) as i64;
+                    // Длительность — в подписи («Видео 0:15»): по ней лента рисует метку.
+                    let dur = d.duration().unwrap_or(0.0).round() as i64;
                     let label = if round { "Видеосообщение" } else { "Видео" };
-                    (
-                        MediaKind::Video,
-                        name.unwrap_or_else(|| format!("{label} {}:{:02}", dur / 60, dur % 60)),
-                        w,
-                        h,
-                        size,
-                    )
+                    (MediaKind::Video, format!("{label} {}:{:02}", dur / 60, dur % 60), w, h, size)
                 }
             } else if mime.starts_with("audio/") {
                 let title = match (d.performer(), d.audio_title()) {
@@ -2131,13 +2126,15 @@ async fn set_muted(ctx: &Ctx, chat: i64, muted: bool) {
 
 // ═══════════════════════════ медиа ═══════════════════════════
 
-/// Файл медиа ленты в кэше: фото — JPEG, стикер — WebP, анимированный стикер — TGS,
-/// голосовое — OGG.
+/// Файл медиа ленты в кэше: фото и превью видео — JPEG, стикер — WebP,
+/// анимированный стикер — TGS, голосовое — OGG, GIF — MP4.
 pub fn media_cache_path(chat: i64, id: i32, kind: MediaKind) -> PathBuf {
     let ext = match kind {
         MediaKind::Sticker => "webp",
         MediaKind::AnimatedSticker => "tgs",
         MediaKind::Voice => "ogg",
+        // GIF — это MP4 без звука; у видео в кэше лежит только превью (JPEG).
+        MediaKind::Gif => "mp4",
         _ => "jpg",
     };
     config::media_dir().join(format!("{chat}_{id}.{ext}"))
@@ -2238,7 +2235,8 @@ fn pick_photo_size(thumbs: &[PhotoSize]) -> Option<&PhotoSize> {
         .or_else(|| thumbs.iter().filter(ok).max_by_key(|t| t.size()))
 }
 
-/// Stripped-превью (у голосовых — волна) и адрес файла для ленты.
+/// Stripped-превью (у голосовых — волна) и адрес файла для ленты: фото,
+/// стикера, голосового, GIF или превью видео.
 fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
     match media {
         Media::Photo(p) => {
@@ -2257,7 +2255,29 @@ fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
             Vec::new(),
             pack_loc(s.document.dc_id(), s.document.to_raw_input_location()),
         ),
-        Media::Document(d) => (voice_waveform(d), pack_loc(d.dc_id(), d.to_raw_input_location())),
+        Media::Document(d) => {
+            let (voice, _) = doc_attrs(d);
+            if voice {
+                return (voice_waveform(d), pack_loc(d.dc_id(), d.to_raw_input_location()));
+            }
+            let thumbs = d.thumbs();
+            let stripped = thumbs
+                .iter()
+                .find_map(|t| match t {
+                    PhotoSize::Stripped(s) => Some(s.bytes.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let video = d.mime_type().is_some_and(|m| m.starts_with("video/")) && !d.is_animated();
+            let loc = if video {
+                // Видео: в ленте — превью-картинка (~320 px), сам файл качается по клику.
+                pick_photo_size(&thumbs).and_then(|t| t.to_raw_input_location())
+            } else {
+                // GIF: сам MP4 (обычно сотни КБ) — он играет прямо в ленте.
+                d.to_raw_input_location()
+            };
+            (stripped, pack_loc(d.dc_id(), loc))
+        }
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -2357,6 +2377,13 @@ async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
 async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     let Some(row) = ctx.store.get_message(chat, id) else { return };
     let Some(cache) = fetch_to_cache(ctx, &row).await else { return };
+    if row.media_kind == MediaKind::Gif {
+        // Размер показа: рамка 360×380 логических пикселей, как у фото в ленте.
+        let scale = ctx.sh.sticker_px.load(Ordering::Relaxed) as f32 / crate::ui::STICKER;
+        let (w, h) = ((360.0 * scale) as u32, (380.0 * scale) as u32);
+        crate::video::decode_gif(chat, id, cache, w, h, ctx.sink.clone());
+        return;
+    }
     if row.media_kind == MediaKind::AnimatedSticker {
         let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
         let frames = tokio::task::spawn_blocking(move || {

@@ -44,6 +44,18 @@ ogg = "0.9.2"
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
 wsola = "0.3.0"
 cpal = "0.18.2"
+# GIF и видео: Media Foundation из Windows (H.264/HEVC, аппаратное декодирование), без FFmpeg.
+# Тот же крейт `windows`, что уже тянет cpal, — только дополнительные разделы API.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+# NV12 → RGB для кадров GIF/видео: SIMD (AVX2/SSE), в 19 раз быстрее простого цикла.
+yuvutils-rs = { version = "0.8.3", default-features = false, features = ["avx", "sse"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

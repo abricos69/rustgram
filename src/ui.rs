@@ -324,7 +324,7 @@ impl FeedModel {
 // ═══════════════════════════ анимации ═══════════════════════════
 
 /// Размер стикера в ленте, логические пиксели.
-const STICKER: f32 = 180.0;
+pub const STICKER: f32 = 180.0;
 /// Сколько памяти могут занимать сжатые кадры анимаций открытого чата.
 const ANIM_BUDGET: usize = 64 << 20;
 
@@ -866,10 +866,34 @@ fn run_bench() {
                     (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
                     perf::rss_mb()
                 );
-                with_ui(|u| if n == 141 { u.voice_speed_next() } else { u.voice_stop() });
+                with_ui(|u| {
+                    if n == 141 {
+                        u.voice_speed_next();
+                    } else {
+                        u.voice_stop();
+                        u.demo_open(demo::VIDEOS);
+                    }
+                });
                 phase.set((perf::cpu_ms(), Instant::now()));
             }
-            61..=161 => {}
+            // GIF: кадры декодируются один раз (gif.decode в итоге), дальше — из кэша.
+            167 => phase.set((perf::cpu_ms(), Instant::now())),
+            187 => {
+                let (cpu, t) = phase.get();
+                let (gifs, kb) = ANIMS.with(|a| {
+                    let a = a.borrow();
+                    (a.map.len(), a.bytes / 1024)
+                });
+                log::info!(
+                    target: "rustgram::perf",
+                    "GIFs playing ({gifs} in cache, {kb} KB): CPU {:.0} ms over {:.1} s ({:.1}% of one core), RSS {:.0} MB",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::rss_mb()
+                );
+            }
+            61..=187 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1126,6 +1150,7 @@ impl Ui {
             "picker" => self.toggle_picker(),
             "stickers" => self.demo_open(demo::STICKERS),
             "voices" => self.demo_open(demo::VOICES),
+            "videos" => self.demo_open(demo::VIDEOS),
             // Голосовое играет (без звука) на 1.5x — для снимка состояния плеера.
             "voice-playing" => {
                 self.demo_open(demo::VOICES);
@@ -1176,6 +1201,7 @@ impl Ui {
         app.set_save_edits(s.save_edits);
         app.set_show_deleted(s.show_deleted);
         app.set_auto_photos(s.auto_photos);
+        app.set_autoplay_gifs(s.autoplay_gifs);
         app.set_gpu(s.gpu);
         if let Some(t) = &self.tray {
             t.set_ghost(s.ghost.enabled);
@@ -1195,6 +1221,7 @@ impl Ui {
         s.save_edits = app.get_save_edits();
         s.show_deleted = app.get_show_deleted();
         s.auto_photos = app.get_auto_photos();
+        s.autoplay_gifs = app.get_autoplay_gifs();
         s.gpu = app.get_gpu();
         self.settings.save();
         self.tg.send(Cmd::SettingsChanged(self.settings.clone()));
@@ -1882,7 +1909,11 @@ impl Ui {
         let key = (m.chat_id, m.id);
         let image = self.images.get(&key);
         let has_image = m.media_kind.is_inline_image();
-        let anim = if m.media_kind == MediaKind::AnimatedSticker { anim_info(m.id) } else { None };
+        let anim = if matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::Gif) {
+            anim_info(m.id)
+        } else {
+            None
+        };
         let thumb = if has_image && image.is_none() && !m.thumb.is_empty() {
             self.thumb_image(m)
         } else {
@@ -1902,6 +1933,11 @@ impl Ui {
             }
             MediaKind::Voice => ("Голосовое сообщение".to_string(), format!("{} · {size}", m.media_desc.trim_start_matches("Голосовое "))),
             MediaKind::Gif => ("GIF".into(), size),
+            // Метка на превью: длительность из подписи «Видео 0:15».
+            MediaKind::Video => {
+                let dur = m.media_desc.rsplit(' ').next().filter(|t| t.contains(':')).unwrap_or("");
+                (dur.to_string(), size)
+            }
             MediaKind::Photo => ("Фото".into(), size),
             MediaKind::AnimatedSticker | MediaKind::VideoSticker => (m.media_desc.clone(), String::new()),
             _ => (m.media_desc.clone(), size),
@@ -2060,6 +2096,22 @@ impl Ui {
         let Some(kind) = self.find(id).map(|m| m.media_kind) else { return };
         let px = (STICKER * self.window.window().scale_factor()).round() as u32;
         if self.demo {
+            // В демо нет сети: GIF и превью видео лежат в кэше заранее.
+            if kind == MediaKind::Gif {
+                self.image_requested.insert(key);
+                let scale = self.window.window().scale_factor();
+                let (w, h) = ((360.0 * scale) as u32, (380.0 * scale) as u32);
+                let path = tg::media_cache_path(chat, id, kind);
+                crate::video::decode_gif(chat, id, path, w, h, self.sink.clone());
+            } else if kind == MediaKind::Video {
+                self.image_requested.insert(key);
+                let sink = self.sink.clone();
+                std::thread::spawn(move || {
+                    if let Some(buf) = tg::decode_image(&tg::media_cache_path(chat, id, kind), 640, false) {
+                        sink.send(Event::Image { chat, id, buf });
+                    }
+                });
+            }
             // В демо нет сети: анимированные стикеры лежат в кэше заранее.
             if kind == MediaKind::AnimatedSticker {
                 self.image_requested.insert(key);
@@ -2074,8 +2126,13 @@ impl Ui {
             }
             return;
         }
-        // Стикеры маленькие — грузим их всегда; фото — по настройке.
-        if !self.settings.auto_photos && !kind.is_sticker() {
+        // Стикеры маленькие — грузим их всегда; GIF и фото (и превью видео) — по настройкам.
+        let auto = match kind {
+            k if k.is_sticker() => true,
+            MediaKind::Gif => self.settings.autoplay_gifs,
+            _ => self.settings.auto_photos,
+        };
+        if !auto {
             return;
         }
         if px != self.sent_sticker_px {
@@ -2607,9 +2664,13 @@ impl Ui {
             open_path(&m.media_path);
             return;
         }
-        // Фото/стикер, уже показанные в ленте, лежат в кэше.
-        let ext = if m.media_kind == MediaKind::Sticker { "webp" } else { "jpg" };
-        let cached = config::media_dir().join(format!("{chat}_{id}.{ext}"));
+        // У видео в кэше только превью — качаем сам файл.
+        if m.media_kind == MediaKind::Video {
+            self.download(id, true);
+            return;
+        }
+        // Фото, стикер, GIF, уже показанные в ленте, лежат в кэше.
+        let cached = tg::media_cache_path(chat, id, m.media_kind);
         if m.media_kind.is_inline_image() && cached.exists() {
             open_path(&cached.to_string_lossy());
             return;

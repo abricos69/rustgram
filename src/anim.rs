@@ -8,24 +8,45 @@ use std::ffi::c_char;
 use std::io::Read;
 use std::sync::{Mutex, Once};
 
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 use thorvg_sys as tvg;
 
 /// Частота проигрывания: стикеры Telegram сделаны в 60 к/с, но 30 почти не
 /// отличить на глаз, а памяти и процессора уходит вдвое меньше.
 pub const MAX_FPS: f32 = 30.0;
 
-/// Готовые кадры анимации (премультиплицированный RGBA, каждый сжат LZ4).
+/// Как хранятся пиксели кадров.
+#[derive(Clone, Copy, PartialEq)]
+enum Pixels {
+    /// Премультиплицированный RGBA (стикеры: нужна прозрачность).
+    Rgba,
+    /// NV12 (GIF и видео): вдвое компактнее RGBA, в RGB переводится при показе.
+    Nv12 { bt709: bool },
+}
+
+/// Готовые кадры анимации (каждый сжат LZ4).
 pub struct Frames {
     w: u32,
     h: u32,
     fps: f32,
+    pixels: Pixels,
     frames: Vec<Vec<u8>>,
     /// Сжатый размер всех кадров.
     pub bytes: usize,
 }
 
+thread_local! {
+    /// Распакованный NV12-кадр (переиспользуется, чтобы не выделять память на каждый кадр).
+    static NV12: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Frames {
+    /// Кадры видео в NV12 (`w`, `h` чётные), уже сжатые LZ4.
+    pub fn nv12(w: u32, h: u32, frame_ms: f32, frames: Vec<Vec<u8>>, bt709: bool) -> Self {
+        let bytes = frames.iter().map(Vec::len).sum();
+        Self { w, h, fps: 1000.0 / frame_ms.max(1.0), pixels: Pixels::Nv12 { bt709 }, frames, bytes }
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -38,10 +59,40 @@ impl Frames {
     /// Распаковать кадр в картинку для Slint.
     pub fn image(&self, i: usize) -> Option<Image> {
         let data = self.frames.get(i % self.frames.len().max(1))?;
-        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(self.w, self.h);
-        lz4_flex::block::decompress_into(data, buf.make_mut_bytes()).ok()?;
-        Some(Image::from_rgba8_premultiplied(buf))
+        match self.pixels {
+            Pixels::Rgba => {
+                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(self.w, self.h);
+                lz4_flex::block::decompress_into(data, buf.make_mut_bytes()).ok()?;
+                Some(Image::from_rgba8_premultiplied(buf))
+            }
+            Pixels::Nv12 { bt709 } => NV12.with(|yuv| {
+                let (w, h) = (self.w as usize, self.h as usize);
+                let mut yuv = yuv.borrow_mut();
+                yuv.resize(w * h * 3 / 2, 0);
+                lz4_flex::block::decompress_into(data, &mut yuv).ok()?;
+                let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(self.w, self.h);
+                nv12_to_rgb(&yuv, w, h, bt709, buf.make_mut_bytes());
+                Some(Image::from_rgb8(buf))
+            }),
+        }
     }
+}
+
+/// NV12 (ограниченный диапазон 16–235) → RGB, BT.601 или BT.709.
+/// `yuvutils-rs` (AVX2/SSE): ~0,02 мс на кадр 360×270 против ~0,4 мс простым циклом.
+pub fn nv12_to_rgb(src: &[u8], w: usize, h: usize, bt709: bool, out: &mut [u8]) {
+    use yuvutils_rs::{YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
+    let (luma, chroma) = src.split_at(w * h);
+    let img = YuvBiPlanarImage {
+        y_plane: luma,
+        y_stride: w as u32,
+        uv_plane: chroma,
+        uv_stride: w as u32,
+        width: w as u32,
+        height: h as u32,
+    };
+    let matrix = if bt709 { YuvStandardMatrix::Bt709 } else { YuvStandardMatrix::Bt601 };
+    let _ = yuvutils_rs::yuv_nv12_to_rgb(&img, out, w as u32 * 3, YuvRange::Limited, matrix, YuvConversionMode::Balanced);
 }
 
 /// TGS-стикер (gzip + Lottie JSON) → кадры размером не больше `size`×`size`.
@@ -147,7 +198,7 @@ unsafe fn render_with(anim: tvg::Tvg_Animation, json: &[u8], size: u32) -> Optio
         tvg::tvg_canvas_remove(canvas, pic);
         tvg::tvg_canvas_destroy(canvas);
         drop(buf);
-        Some(Frames { w, h, fps, frames, bytes })
+        Some(Frames { w, h, fps, pixels: Pixels::Rgba, frames, bytes })
     }
 }
 
@@ -190,6 +241,22 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_colors() {
+        // 2×2: белый, чёрный, красный (BT.601) — по одному цвету на кадр.
+        let cases = [((235, 128, 128), (255, 255, 255)), ((16, 128, 128), (0, 0, 0)), ((81, 90, 240), (255, 0, 0))];
+        for ((y, u, v), (r, g, b)) in cases {
+            let src = [y, y, y, y, u, v];
+            let mut out = [0u8; 12];
+            nv12_to_rgb(&src, 2, 2, false, &mut out);
+            for p in out.chunks(3) {
+                for (got, want) in p.iter().zip([r, g, b]) {
+                    assert!((*got as i32 - want as i32).abs() <= 2, "{p:?} vs {:?}", (r, g, b));
+                }
+            }
+        }
+    }
 
     #[test]
     fn renders_demo_sticker() {

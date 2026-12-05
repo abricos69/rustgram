@@ -10,6 +10,12 @@ pub const STICKERS: i64 = 1006;
 /// Чат с голосовыми.
 pub const VOICES: i64 = 1007;
 
+/// Чат с GIF и видео.
+pub const VIDEOS: i64 = 1008;
+
+/// GIF для демо: MP4 H.264 без звука, как у Telegram (3 с, 320×240, 40 КБ).
+const DEMO_GIF: &[u8] = include_bytes!("../assets/demo-gif.mp4");
+
 /// Голосовое для демо: настоящий OGG Opus (синтезированная речь, 11 с, 25 КБ).
 const DEMO_VOICE: &[u8] = include_bytes!("../assets/demo-voice.ogg");
 
@@ -63,6 +69,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     chats.push(a2);
     chats.push(seed_stickers(store));
     chats.push(seed_voices(store));
+    chats.push(seed_videos(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -135,6 +142,9 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(VOICES, 2).is_none() {
             store.upsert_chats(&[seed_voices(store)]);
         }
+        if store.get_message(VIDEOS, 2).is_none() {
+            store.upsert_chats(&[seed_videos(store)]);
+        }
         let chats = store.load_chats();
         seed_avatars(&chats);
         return chats;
@@ -155,6 +165,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     }
     chats.push(seed_stickers(store));
     chats.push(seed_voices(store));
+    chats.push(seed_videos(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -265,6 +276,50 @@ fn seed_voices(store: &Store) -> ChatRow {
     }
     store.upsert_messages(&msgs, false);
     chat(VOICES, "Голосовые", ChatKind::User, "🎤 Голосовое сообщение", 500, 0)
+}
+
+/// Чат с GIF и видео. GIF лежит в кэше медиа (MP4), у видео в кэше — превью
+/// (первый кадр, его делает сам декодер), а файл для внешнего плеера — рядом.
+fn seed_videos(store: &Store) -> ChatRow {
+    let mut msgs = vec![msg(VIDEOS, 1, false, "GIF и видео", 1_000, "GIF играют прямо в ленте, видео — превью с длительностью 👇")];
+    for (id, out, kind, text) in [
+        (2, false, MediaKind::Gif, ""),
+        (3, true, MediaKind::Gif, "GIF с подписью: кадры декодируются один раз и берутся из кэша"),
+        (4, false, MediaKind::Video, ""),
+    ] {
+        let mut m = msg(VIDEOS, id, out, if out { "Вы" } else { "GIF и видео" }, 900 - id as i64 * 30, text);
+        m.media_kind = kind;
+        m.media_w = 320;
+        m.media_h = 240;
+        m.media_size = DEMO_GIF.len() as i64;
+        let clip = crate::config::media_dir().join(format!("{VIDEOS}_{id}.mp4"));
+        if !clip.exists() {
+            let _ = std::fs::write(&clip, DEMO_GIF);
+        }
+        if kind == MediaKind::Video {
+            m.media_desc = "Видео 0:03".into();
+            m.media_path = clip.to_string_lossy().into_owned();
+            let poster = crate::tg::media_cache_path(VIDEOS, id, kind);
+            if !poster.exists() {
+                // Media Foundation — в отдельном потоке: у потока интерфейса свой режим COM.
+                let jpeg = std::thread::spawn(move || {
+                    let rgb = crate::video::poster(&clip, 320, 240)?;
+                    let mut out = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+                        .encode(rgb.as_bytes(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                        .ok()?;
+                    Some(out)
+                })
+                .join();
+                if let Ok(Some(jpeg)) = jpeg {
+                    let _ = std::fs::write(poster, jpeg);
+                }
+            }
+        }
+        msgs.push(m);
+    }
+    store.upsert_messages(&msgs, false);
+    chat(VIDEOS, "GIF и видео", ChatKind::User, "🎬 Видео", 450, 0)
 }
 
 /// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.

@@ -93,6 +93,8 @@ pub struct Settings {
     pub show_deleted: bool,
     /// Автоматически загружать фото в открытом чате.
     pub auto_photos: bool,
+    /// Проигрывать GIF в ленте сразу (иначе — по клику).
+    pub autoplay_gifs: bool,
     /// Рисовать интерфейс видеокартой (OpenGL). По умолчанию — процессором:
     /// так клиент запускается быстрее и занимает на ~70 МБ меньше памяти.
     pub gpu: bool,
@@ -112,6 +114,7 @@ impl Default for Settings {
             save_edits: true,
             show_deleted: true,
             auto_photos: true,
+            autoplay_gifs: true,
             gpu: false,
             font_size: 15.0,
             recent_emoji: Vec::new(),

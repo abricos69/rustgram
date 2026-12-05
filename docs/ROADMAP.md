@@ -15,7 +15,9 @@ Effort: **S** — under an hour, **M** — a few hours, **L** — a day or more.
 3. **Video is split by codec.** Media Foundation handles MP4 (H.264/HEVC: GIFs, videos, round video messages)
    with hardware decoding and zero added binary size. Video stickers (WebM VP9 with transparency) go through
    libvpx: the Windows VP9 decoder is a Microsoft Store extension that may be missing and does not appear
-   to decode the alpha channel.
+   to decode the alpha channel. **GIFs are decoded once, not on every loop:** even with hardware decoding the
+   Media Foundation pipeline costs ~1–2 ms of CPU per frame, so a looping GIF goes through the same frame
+   cache as stickers (NV12, LZ4), and replaying it costs ~0.13 ms per frame.
 4. **Voice messages in pure Rust.** symphonia does not decode Opus natively (only through a libopus adapter),
    so we use `ogg` + `opus1` (bit-exact with libopus, ~1000× real time). Audio is decoded at the clip's own
    bandwidth (16 or 24 kHz) and Windows resamples it to the device, which makes pitch-preserving 1.5×/2×
@@ -100,6 +102,10 @@ so it under-reported light loads.
 | CPU at 1.5× / 2× (WSOLA) | **+1.6% of one core** at 24 kHz (~5.7% if it ran at 48 kHz) |
 | First play | **~21 ms** to open the audio device, on the audio thread — the UI never waits |
 | Memory while playing / binary size | **+3 MB** / **+0.5 MB** (`opus1` ~420 KB, `cpal` ~100 KB, `wsola` ~9 KB) |
+| Decode a GIF once (3 s, 75 frames, 320×240) | **~35 ms** (the first one in a session ~100 ms while Media Foundation starts) |
+| Serve one GIF frame to the UI (LZ4 + NV12 → RGB) | **~0.13 ms** (NV12 → RGB itself 0.02 ms with `yuvutils-rs`, 0.4 ms with a plain loop) |
+| CPU while 2 GIFs play at 25 fps | **+3.6% of one core** over idle — mostly drawing; decoding on every loop would cost 1–2 ms per frame |
+| Memory for GIFs / binary size | **~5 MB** per 3-second 320×240 GIF in the frame cache, plus ~14 MB once Media Foundation is loaded / **+80 KB** |
 
 | Item | How | Status |
 |---|---|---|
@@ -109,11 +115,12 @@ so it under-reported light loads.
 | Animated emoji | Same pipeline as stickers | ⏳ |
 | Loop setting | Like Telegram's "Loop animated stickers": play once and stop to save CPU | ⏳ optional |
 | Video stickers and video emoji (WebM VP9 with alpha) | `matroska-demuxer` 🦀 + **libvpx** ⚙️ (C, builds with gcc) decoding both the color stream and the alpha stream (BlockAdditional). Frames go into the same frame cache | ⏳ M |
-| GIFs and videos (MP4 H.264/HEVC) | **Media Foundation** ⚙️ through Microsoft's official `windows` crate: hardware decoding (DXVA), no DLLs, no binary growth. Decode straight to display size; NV12 → RGBA with `yuvutils-rs` 🦀 (SIMD). Muted autoplay in the feed. Windows N editions lack the codec — suggest the Media Feature Pack there | ⏳ L |
+| **GIFs (MP4 H.264/HEVC)** | **Media Foundation** ⚙️ through the `windows` crate (already in the tree via `cpal`): no DLLs, no FFmpeg. The Windows video processor scales straight to display size and outputs NV12; sources above 720p decode on the GPU (D3D11/DXVA — 8× less CPU than software at 720p), smaller ones in software (faster wall time). Each GIF is decoded **once** into the shared frame cache (NV12 + LZ4, 1.5 bytes per pixel, 32 MB cap per clip — longer clips drop frames), then plays through the 30 fps animation ticker like a sticker; NV12 → RGB with `yuvutils-rs` 🦀 (AVX2). Loads and plays by visibility; "Play GIFs automatically" can be turned off. Windows N editions lack the codec — suggest the Media Feature Pack there | ✅ |
+| Videos in the feed | A preview from the message itself (stripped thumbnail, then the ~320 px JPEG thumbnail through the image loader — the video file is not downloaded) with ▶ and the duration. A click downloads the file and opens it in the system player until in-app playback with sound arrives with the media viewer | ✅ |
 | **Voice messages** | `ogg` 🦀 → **`opus1`** 🦀 → `wsola` 🦀 (pitch-preserving 1.5×/2×) → `cpal` 🦀 (WASAPI). The file (tens of KB) is split into Opus packets in memory and decoded inside the audio callback 20 ms at a time — decoded audio is never stored, seeking jumps to a packet. Each clip decodes at its own bandwidth (16/24 kHz, from the packets' TOC byte) and Windows resamples it (`AUTOCONVERTPCM`, default-quality SRC), so no `rubato`. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file; the file downloads on the first click from the stored location. The audio device is open only while playing (+5 s after a pause). The next voice message plays automatically; "listened" is sent only outside ghost mode. `opus-decoder` was rejected: it computes the CELT FFT as an O(N²) DFT and runs 185× slower | ✅ |
 | Round video messages | Same video engine; circular clipping in Slint; audio through the same `cpal` output | ⏳ M |
 | Albums | `grouped_id` is already stored. Mosaic layout following Telegram's algorithm; stripped thumbnails while photos load | ⏳ M |
-| Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video through the same engine | ⏳ M |
+| Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video with sound: streaming GPU decode (no frame cache — videos are long) and the voice-message audio output | ⏳ L |
 | Voice recording (optional) | `cpal` capture + Opus encoding. There is no pure-Rust encoder on par with libopus, so this needs libopus ⚙️ | ⏳ M |
 
 ## Stage 2 — messages like in Telegram
@@ -187,7 +194,7 @@ so it under-reported light loads.
 | gzip (TGS, wallpapers) | flate2 + zlib-rs | 🦀 |
 | Lottie (TGS) | ThorVG (`thorvg-sys`) | ⚙️ ✅ |
 | VP9 + alpha (video stickers) | matroska-demuxer + libvpx | 🦀 + ⚙️ |
-| H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 |
+| H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 ✅ |
 | Opus (voice) | ogg + opus1 | 🦀 ✅ |
 | Audio | cpal + wsola (resampling by Windows) | 🦀 ✅ |
 | SVG (wallpapers) | resvg inside Slint | 🦀 |
@@ -203,7 +210,7 @@ complete replacement exists, ThorVG and libvpx go away.
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. ~~Animation engine → TGS → voice~~ ✅ → MP4 → WebM → albums → media viewer.
+2. ~~Animation engine → TGS → voice → GIF and video previews~~ ✅ → WebM → round videos → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 

@@ -110,9 +110,9 @@ impl MediaKind {
             _ => Self::None,
         }
     }
-    /// Показывается картинкой прямо в ленте.
+    /// Показывается картинкой прямо в ленте (у видео — превью, GIF играет).
     pub fn is_inline_image(self) -> bool {
-        matches!(self, Self::Photo | Self::Sticker | Self::AnimatedSticker)
+        matches!(self, Self::Photo | Self::Sticker | Self::AnimatedSticker | Self::Gif | Self::Video)
     }
     /// Стикер (статичный или анимированный): без «пузыря», размер до 180 px.
     pub fn is_sticker(self) -> bool {

@@ -20,6 +20,7 @@ mod store;
 mod thumb;
 mod tg;
 mod ui;
+mod video;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
