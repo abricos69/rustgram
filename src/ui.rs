@@ -1,7 +1,7 @@
 //! Связка Slint-интерфейса с Telegram-воркером: модели, обработчики,
 //! применение событий. Всё здесь выполняется в потоке интерфейса.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -219,6 +219,139 @@ fn media_preview(m: &MsgRow) -> String {
     tg::preview_text(m, ChatKind::User)
 }
 
+// ═══════════════════════════ модель ленты ═══════════════════════════
+
+/// Модель ленты: в отличие от `VecModel` умеет вставлять пачку строк в начало
+/// одним уведомлением — подгрузка старых сообщений не перестраивает ленту.
+#[derive(Default)]
+struct FeedModel {
+    items: RefCell<Vec<MessageItem>>,
+    notify: slint::ModelNotify,
+}
+
+impl Model for FeedModel {
+    type Data = MessageItem;
+
+    fn row_count(&self) -> usize {
+        self.items.borrow().len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<MessageItem> {
+        self.items.borrow().get(row).cloned()
+    }
+
+    fn set_row_data(&self, row: usize, data: MessageItem) {
+        if let Some(slot) = self.items.borrow_mut().get_mut(row) {
+            *slot = data;
+        } else {
+            return;
+        }
+        self.notify.row_changed(row);
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &self.notify
+    }
+}
+
+impl FeedModel {
+    fn set_vec(&self, items: Vec<MessageItem>) {
+        *self.items.borrow_mut() = items;
+        self.notify.reset();
+    }
+
+    fn push(&self, item: MessageItem) {
+        let row = {
+            let mut v = self.items.borrow_mut();
+            v.push(item);
+            v.len() - 1
+        };
+        self.notify.row_added(row, 1);
+    }
+
+    fn remove(&self, row: usize) {
+        if row < self.row_count() {
+            self.items.borrow_mut().remove(row);
+            self.notify.row_removed(row, 1);
+        }
+    }
+
+    /// Вставить строки в начало (старые сообщения).
+    fn prepend(&self, items: Vec<MessageItem>) {
+        let n = items.len();
+        if n == 0 {
+            return;
+        }
+        {
+            let mut v = self.items.borrow_mut();
+            v.splice(0..0, items);
+        }
+        self.notify.row_added(0, n);
+    }
+}
+
+// ═══════════════════════════ кэш картинок ═══════════════════════════
+
+/// Сколько памяти (RGBA) могут занимать картинки ленты.
+const IMAGE_BUDGET: usize = 160 << 20;
+
+struct CachedImage {
+    img: Image,
+    bytes: usize,
+    used: Cell<u64>,
+}
+
+/// Картинки ленты с лимитом по памяти: при переполнении вытесняются давно
+/// не показанные, в первую очередь — из других чатов.
+#[derive(Default)]
+struct ImageCache {
+    map: HashMap<(i64, i32), CachedImage>,
+    bytes: usize,
+    tick: Cell<u64>,
+}
+
+impl ImageCache {
+    fn touch(&self) -> u64 {
+        let t = self.tick.get() + 1;
+        self.tick.set(t);
+        t
+    }
+
+    fn get(&self, key: &(i64, i32)) -> Option<Image> {
+        let e = self.map.get(key)?;
+        e.used.set(self.touch());
+        Some(e.img.clone())
+    }
+
+    fn contains(&self, key: &(i64, i32)) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// Положить картинку; возвращает вытесненные ключи.
+    fn insert(&mut self, key: (i64, i32), img: Image, bytes: usize, open: Option<i64>) -> Vec<(i64, i32)> {
+        let used = Cell::new(self.touch());
+        if let Some(old) = self.map.insert(key, CachedImage { img, bytes, used }) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        let mut evicted = Vec::new();
+        while self.bytes > IMAGE_BUDGET {
+            let victim = self
+                .map
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(k, e)| (Some(k.0) == open, e.used.get()))
+                .map(|(k, _)| *k);
+            let Some(v) = victim else { break };
+            if let Some(e) = self.map.remove(&v) {
+                self.bytes -= e.bytes;
+            }
+            evicted.push(v);
+        }
+        evicted
+    }
+}
+
 // ═══════════════════════════ состояние UI ═══════════════════════════
 
 struct Ui {
@@ -246,9 +379,11 @@ struct Ui {
 
     open: Option<i64>,
     msgs: Vec<MsgRow>,
-    msg_model: Rc<VecModel<MessageItem>>,
+    msg_model: Rc<FeedModel>,
     shown: Vec<i32>,
-    images: HashMap<(i64, i32), Image>,
+    images: ImageCache,
+    /// Размытые превью фото открытого чата (декодируются из байтов самого сообщения).
+    thumbs: RefCell<HashMap<i32, Image>>,
     image_requested: HashSet<(i64, i32)>,
     downloading: HashSet<(i64, i32)>,
     highlight: Option<(i32, Instant)>,
@@ -324,17 +459,28 @@ fn drain_events() {
     });
 }
 
+/// Параметры демо-режима.
+pub struct DemoOpts {
+    /// Какую панель открыть сразу (для скриншотов).
+    pub panel: String,
+    /// Большая база для замеров: 2 000 чатов, чат на 100 000 сообщений.
+    pub big: bool,
+    /// Прогнать сценарий замеров и выйти.
+    pub bench: bool,
+}
+
 pub fn setup(
     window: &AppWindow,
     store: Arc<Store>,
     settings: Settings,
-    demo: Option<String>,
+    demo: Option<DemoOpts>,
 ) -> anyhow::Result<()> {
+    let _span = crate::perf::Span::new("ui.setup", 0);
     let app = window.global::<App>();
 
     let chat_model = Rc::new(VecModel::<ChatItem>::default());
     let folder_model = Rc::new(VecModel::<FolderItem>::default());
-    let msg_model = Rc::new(VecModel::<MessageItem>::default());
+    let msg_model = Rc::new(FeedModel::default());
     let forward_model = Rc::new(VecModel::<ChatItem>::default());
     let search_model = Rc::new(VecModel::<SearchItem>::default());
     app.set_chats(ModelRc::from(chat_model.clone()));
@@ -432,7 +578,8 @@ pub fn setup(
         msgs: Vec::new(),
         msg_model,
         shown: Vec::new(),
-        images: HashMap::new(),
+        images: ImageCache::default(),
+        thumbs: RefCell::new(HashMap::new()),
         image_requested: HashSet::new(),
         downloading: HashSet::new(),
         highlight: None,
@@ -470,10 +617,68 @@ pub fn setup(
     ui.push_settings();
     ui.update_stats();
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
-    if let Some(panel) = demo {
-        with_ui(|u| u.start_demo(&panel));
+    if let Some(opts) = demo {
+        with_ui(|u| u.start_demo(&opts));
+        if opts.bench {
+            run_bench();
+        }
     }
     Ok(())
+}
+
+/// Сценарий замеров (`--bench`): подгрузка старых сообщений, повторное открытие чата,
+/// поиск. Итог пишется в журнал, после чего программа завершается.
+fn run_bench() {
+    use crate::{demo, perf};
+    let step = Rc::new(std::cell::Cell::new(0u32));
+    let timer = Rc::new(slint::Timer::default());
+    let keep = timer.clone();
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
+        let n = step.get();
+        step.set(n + 1);
+        match n {
+            // Даём окну показаться и отрисовать первый кадр.
+            0..=5 => {}
+            // 20 страниц по 100 старых сообщений (как при прокрутке вверх).
+            6..=25 => {
+                with_ui(|u| u.load_older());
+            }
+            // Прокрутка ленты из 2 000 сообщений: к началу и обратно вниз.
+            26..=45 => {
+                with_ui(|u| {
+                    if n % 2 == 0 {
+                        u.scroll_to(0, 1);
+                    } else {
+                        u.scroll_bottom();
+                    }
+                });
+            }
+            // Переоткрываем чат: сначала другой, потом снова большой.
+            46..=55 => {
+                with_ui(|u| {
+                    let chat = if n % 2 == 0 { demo::BIG } else { demo::SAVED };
+                    u.demo_open(chat);
+                });
+            }
+            56..=60 => {
+                with_ui(|u| {
+                    u.app().set_search_all(true);
+                    u.search(if n % 2 == 0 { "сообщение".into() } else { "релиз завтра".into() });
+                });
+            }
+            _ => {
+                log::info!(
+                    target: "rustgram::perf",
+                    "BENCH SUMMARY (RSS {:.0} MB, CPU {:.0} ms):{}",
+                    perf::rss_mb(),
+                    perf::cpu_ms(),
+                    perf::summary()
+                );
+                keep.stop();
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
 }
 
 pub fn shutdown() {
@@ -596,6 +801,7 @@ fn register_callbacks(app: &App<'_>) {
             u.tg.send(Cmd::LoadImage { chat, id })
         }
     });
+    cb!(on_request_image, |u, id| u.request_image(id));
     cb!(on_show_versions, |u, id| u.show_versions(id));
     cb!(on_goto_message, |u, id| u.goto_message(id));
 
@@ -648,10 +854,11 @@ fn register_callbacks(app: &App<'_>) {
 }
 
 impl Ui {
-    fn start_demo(&mut self, panel: &str) {
+    fn start_demo(&mut self, opts: &DemoOpts) {
         use crate::demo;
         self.demo = true;
-        let chats = demo::seed(&self.store);
+        let first = if opts.big { demo::BIG } else { demo::ALICE };
+        let chats = if opts.big { demo::seed_big(&self.store) } else { demo::seed(&self.store) };
         self.apply(Event::Me {
             id: demo::SAVED,
             name: "Демо Пользователь".into(),
@@ -677,16 +884,9 @@ impl Ui {
         ]));
         self.apply(Event::UserStatus { chat: demo::ALICE, text: "в сети".into() });
         self.flush();
-        self.open_chat(demo::ALICE, None);
-        let msgs = self.store.load_latest(demo::ALICE, 50);
-        self.apply(Event::History {
-            chat: demo::ALICE,
-            msgs,
-            mode: HistoryMode::Replace,
-            at_start: false,
-        });
+        self.demo_open(first);
         self.update_stats();
-        match panel {
+        match opts.panel.as_str() {
             "settings" => self.app().set_settings_open(true),
             "versions" => self.show_versions(95),
             "deleted" => self.show_deleted_log(),
@@ -700,6 +900,14 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    /// Открыть чат в демо-режиме: история берётся из локальной базы, без воркера.
+    fn demo_open(&mut self, chat: i64) {
+        let _span = crate::perf::Span::new("chat.open", 0);
+        self.open_chat(chat, None);
+        let msgs = self.store.load_latest(chat, 50);
+        self.apply(Event::History { chat, msgs, mode: HistoryMode::Replace, at_start: false });
     }
 
     fn app(&self) -> App<'_> {
@@ -727,6 +935,7 @@ impl Ui {
         app.set_save_edits(s.save_edits);
         app.set_show_deleted(s.show_deleted);
         app.set_auto_photos(s.auto_photos);
+        app.set_gpu(s.gpu);
         if let Some(t) = &self.tray {
             t.set_ghost(s.ghost.enabled);
         }
@@ -745,6 +954,7 @@ impl Ui {
         s.save_edits = app.get_save_edits();
         s.show_deleted = app.get_show_deleted();
         s.auto_photos = app.get_auto_photos();
+        s.gpu = app.get_gpu();
         self.settings.save();
         self.tg.send(Cmd::SettingsChanged(self.settings.clone()));
         if let Some(t) = &self.tray {
@@ -939,7 +1149,11 @@ impl Ui {
                 }
             }
             Event::Image { chat, id, buf } => {
-                self.images.insert((chat, id), Image::from_rgba8(buf));
+                let bytes = buf.as_bytes().len();
+                for k in self.images.insert((chat, id), Image::from_rgba8(buf), bytes, self.open) {
+                    // Вытесненную картинку можно будет запросить снова.
+                    self.image_requested.remove(&k);
+                }
                 if self.open == Some(chat) {
                     self.refresh_row(id);
                 }
@@ -1127,6 +1341,7 @@ impl Ui {
     }
 
     fn rebuild_chats(&mut self) {
+        let _span = crate::perf::Span::new("chats.rebuild", self.chats.len());
         let filter = self.filter.clone();
         let mut list: Vec<(&ChatRow, i32)> = self
             .chats
@@ -1264,6 +1479,10 @@ impl Ui {
         self.msgs.clear();
         self.shown.clear();
         self.msg_model.set_vec(Vec::new());
+        // Запросы и превью относятся к закрытому чату: при повторном открытии
+        // видимые картинки запросятся заново (из кэша на диске — мгновенно).
+        self.image_requested.clear();
+        self.thumbs.borrow_mut().clear();
         self.reply_to = None;
         self.editing = None;
         let app = self.app();
@@ -1373,6 +1592,11 @@ impl Ui {
         let key = (m.chat_id, m.id);
         let image = self.images.get(&key);
         let has_image = m.media_kind.is_inline_image();
+        let thumb = if has_image && image.is_none() && !m.thumb.is_empty() {
+            self.thumb_image(m)
+        } else {
+            None
+        };
         let (iw, ih) = fit_size(m.media_w, m.media_h, m.media_kind);
         let size = if m.media_size > 0 { tg::format_size(m.media_size) } else { String::new() };
         let missed_call = m.media_kind == MediaKind::Call && m.media_h == 1;
@@ -1416,7 +1640,9 @@ impl Ui {
             media_sub: ss(sub),
             has_image,
             image_loaded: image.is_some(),
-            image: image.cloned().unwrap_or_default(),
+            has_thumb: thumb.is_some(),
+            thumb: thumb.unwrap_or_default(),
+            image: image.clone().unwrap_or_default(),
             img_w: iw,
             img_h: ih,
             downloading: missed_call
@@ -1453,6 +1679,7 @@ impl Ui {
     /// Перестроить ленту целиком; `scroll` — (строка, режим прокрутки):
     /// 0 — вниз, 1 — показать строку, 2 — удержать строку после подгрузки старых.
     fn rebuild_messages(&mut self, scroll: Option<(usize, i32)>) {
+        let _span = crate::perf::Span::new("feed.rebuild", self.msgs.len());
         let visible = self.visible_msgs();
         let mut items = Vec::with_capacity(visible.len());
         let mut prev: Option<&MsgRow> = None;
@@ -1466,7 +1693,6 @@ impl Ui {
         if let Some((row, mode)) = scroll {
             self.scroll_to(row, mode);
         }
-        self.request_images();
     }
 
     fn scroll_to(&self, row: usize, mode: i32) {
@@ -1483,25 +1709,27 @@ impl Ui {
         self.app().set_at_bottom(true);
     }
 
-    fn request_images(&mut self) {
-        if !self.settings.auto_photos {
+    /// Строка с картинкой появилась на экране (вызывается из Slint).
+    fn request_image(&mut self, id: i32) {
+        if !self.settings.auto_photos || self.demo {
             return;
         }
         let Some(chat) = self.open else { return };
-        let wanted: Vec<i32> = self
-            .msgs
-            .iter()
-            .rev()
-            .filter(|m| m.media_kind.is_inline_image())
-            .filter(|m| !self.images.contains_key(&(chat, m.id)))
-            .filter(|m| !self.image_requested.contains(&(chat, m.id)))
-            .take(80)
-            .map(|m| m.id)
-            .collect();
-        for id in wanted {
-            self.image_requested.insert((chat, id));
-            self.tg.send(Cmd::LoadImage { chat, id });
+        let key = (chat, id);
+        if self.images.contains(&key) || !self.image_requested.insert(key) {
+            return;
         }
+        self.tg.send(Cmd::LoadImage { chat, id });
+    }
+
+    /// Размытое превью из stripped-байтов сообщения (кэшируется на время открытого чата).
+    fn thumb_image(&self, m: &MsgRow) -> Option<Image> {
+        if let Some(img) = self.thumbs.borrow().get(&m.id) {
+            return Some(img.clone());
+        }
+        let img = Image::from_rgba8(crate::thumb::decode(&m.thumb)?);
+        self.thumbs.borrow_mut().insert(m.id, img.clone());
+        Some(img)
     }
 
     fn refresh_row(&self, id: i32) {
@@ -1559,21 +1787,48 @@ impl Ui {
                 }
                 // Сохраняем подгруженные ранее старые сообщения, если они примыкают.
                 let min_new = msgs.first().map(|m| m.id).unwrap_or(i32::MAX);
-                let mut keep: Vec<MsgRow> = self
-                    .msgs
-                    .drain(..)
-                    .filter(|m| m.id < min_new)
-                    .collect();
-                keep.extend(msgs);
-                self.msgs = keep;
+                let mut all = std::mem::take(&mut self.msgs);
+                let split = all.partition_point(|m| m.id < min_new);
+                let old_tail = all.split_off(split);
+                all.extend(msgs);
+                self.msgs = all;
                 let was_empty = self.shown.is_empty();
                 let at_bottom = self.app().get_at_bottom();
-                let n = self.visible_msgs().len();
-                self.rebuild_messages(if was_empty || at_bottom {
-                    n.checked_sub(1).map(|r| (r, 0))
+                let new_ids: Vec<i32> = self.visible_msgs().iter().map(|m| m.id).collect();
+                let n = new_ids.len();
+                let old_n = self.shown.len();
+                if !was_empty && n >= old_n && new_ids[..old_n] == self.shown[..] {
+                    // Та же лента (плюс, возможно, новые в конце) — обычный ответ сервера
+                    // после показа локальной копии. Обновляем только изменившиеся строки.
+                    let _span = crate::perf::Span::new("feed.patch", n);
+                    let changed: Vec<i32> = self.msgs[split..]
+                        .iter()
+                        .filter(|m| {
+                            old_tail
+                                .binary_search_by_key(&m.id, |o| o.id)
+                                .is_ok_and(|i| old_tail[i] != **m)
+                        })
+                        .map(|m| m.id)
+                        .collect();
+                    for id in changed {
+                        self.refresh_row(id);
+                    }
+                    for id in &new_ids[old_n..] {
+                        let Ok(i) = self.msgs.binary_search_by_key(id, |m| m.id) else { continue };
+                        let item = self.build_item(&self.msgs[i], self.prev_visible(i));
+                        self.shown.push(*id);
+                        self.msg_model.push(item);
+                    }
+                    if at_bottom && n > old_n {
+                        self.scroll_bottom();
+                    }
                 } else {
-                    None
-                });
+                    self.rebuild_messages(if was_empty || at_bottom {
+                        n.checked_sub(1).map(|r| (r, 0))
+                    } else {
+                        None
+                    });
+                }
                 // Сообщений меньше, чем помещается на экран, — сразу подгружаем старые.
                 if n < 25 && !at_start && !self.app().get_history_start() {
                     self.load_older();
@@ -1586,15 +1841,34 @@ impl Ui {
                     self.app().set_history_start(true);
                     return;
                 }
-                let added = older
-                    .iter()
-                    .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
-                    .count();
+                let _span = crate::perf::Span::new("feed.prepend", older.len());
+                let n_older = older.len();
                 let mut all = older;
                 all.append(&mut self.msgs);
                 self.msgs = all;
+                // Строим только новые строки и вставляем их в начало одним уведомлением.
+                let mut items = Vec::new();
+                let mut ids = Vec::new();
+                let mut prev: Option<&MsgRow> = None;
+                for m in self.msgs[..n_older]
+                    .iter()
+                    .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
+                {
+                    items.push(self.build_item(m, prev));
+                    ids.push(m.id);
+                    prev = Some(m);
+                }
+                let added = ids.len();
+                let old_first = self.shown.first().copied();
+                self.shown.splice(0..0, ids);
+                self.msg_model.prepend(items);
+                // У бывшего первого сообщения появился предшественник:
+                // разделитель дня и подпись отправителя могли измениться.
+                if let Some(id) = old_first {
+                    self.refresh_row(id);
+                }
                 // Держим на экране то же сообщение, что было первым.
-                self.rebuild_messages(Some((added, 2)));
+                self.scroll_to(added, 2);
             }
             HistoryMode::Around(target) => {
                 self.detached = true;
@@ -1640,7 +1914,6 @@ impl Ui {
                     self.msgs.insert(i, row);
                     self.rebuild_messages(None);
                 }
-                self.request_images();
             }
         }
     }
@@ -2185,6 +2458,7 @@ impl Ui {
             self.app().set_search_status(ss(""));
             return;
         }
+        let _span = crate::perf::Span::new("search.local", 0);
         if self.app().get_search_all() {
             let rows = self.store.search(None, &q, 300);
             self.show_search(&rows);

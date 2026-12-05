@@ -223,6 +223,15 @@ export component SettingsView inherits Rectangle {
                         checked <=> App.auto-photos;
                         toggled => { App.settings-changed(); }
                     }
+                    ToggleRow {
+                        title: "Аппаратное ускорение (GPU)";
+                        subtitle: "Плавнее на больших экранах, но +70 МБ памяти. После перезапуска";
+                        icon: @image-url("icons/tg/fullscreen.svg");
+                        has-icon: true;
+                        icon-bg: #f29b5a;
+                        checked <=> App.gpu;
+                        toggled => { App.settings-changed(); }
+                    }
                 }
 
                 SectionLabel { text: "Данные"; }

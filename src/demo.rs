@@ -114,3 +114,76 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
 
     chats
 }
+
+/// Большой чат для замеров (`--demo --big`).
+pub const BIG: i64 = 1_000_777;
+
+/// Заполняет `demo-big.db`: 2 000 чатов и чат на 100 000 сообщений.
+/// База заполняется один раз, повторные запуски только читают её.
+pub fn seed_big(store: &Store) -> Vec<ChatRow> {
+    if store.get_message(BIG, 1).is_some() {
+        return store.load_chats();
+    }
+    let t = std::time::Instant::now();
+    let kinds = [ChatKind::User, ChatKind::Group, ChatKind::Channel, ChatKind::User, ChatKind::Bot];
+    let mut chats = vec![chat(BIG, "Большой чат (100 000)", ChatKind::Group, "Последнее сообщение", 10, 3)];
+    for i in 0..2_000i64 {
+        let kind = kinds[(i % 5) as usize];
+        let id = match kind {
+            ChatKind::Channel => CHANNEL_BASE - i,
+            ChatKind::Group => -(10_000 + i),
+            _ => 2_000_000 + i,
+        };
+        chats.push(chat(id, &format!("Чат №{i}"), kind, &format!("Сообщение {i} 🙂"), 60 * i, (i % 7) as i32));
+    }
+    store.upsert_chats(&chats);
+
+    let words = [
+        "привет", "как", "дела", "сегодня", "релиз", "Rust", "быстро", "сообщение", "проверка", "завтра",
+        "встреча", "код", "Telegram", "клиент", "работает", "отлично", "посмотри", "ссылка", "файл", "ок",
+    ];
+    let emoji = ["😀", "🚀", "🔥", "👍", "❤️", "🎉"];
+    let total = 100_000i32;
+    let mut batch = Vec::with_capacity(5_000);
+    for id in 1..=total {
+        // Детерминированный «случайный» текст разной длины.
+        let mut x = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = || {
+            x ^= x >> 29;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x
+        };
+        let len = 1 + (next() % 30) as usize;
+        let mut text = String::new();
+        for w in 0..len {
+            if w > 0 {
+                text.push(if next() % 17 == 0 { '\n' } else { ' ' });
+            }
+            text.push_str(words[(next() % words.len() as u64) as usize]);
+        }
+        if next() % 8 == 0 {
+            text.push(' ');
+            text.push_str(emoji[(next() % emoji.len() as u64) as usize]);
+        }
+        let out = next() % 3 == 0;
+        let sender = 3_000_000 + (next() % 12) as i64;
+        let mut m = msg(BIG, id, out, if out { "Вы" } else { "Участник" }, ((total - id) as i64) * 40, &text);
+        m.sender_id = if out { SAVED } else { sender };
+        if !out {
+            m.sender_name = format!("Участник {}", sender - 3_000_000);
+        }
+        if id > 10 && next() % 20 == 0 {
+            m.reply_to = id - 1 - (next() % 10) as i32;
+        }
+        batch.push(m);
+        if batch.len() == 5_000 {
+            store.upsert_messages(&batch, false);
+            batch.clear();
+        }
+    }
+    store.upsert_messages(&batch, false);
+    log::info!(target: "rustgram::perf", "seed_big: {} ms", t.elapsed().as_millis());
+    chats
+}
+
+const CHANNEL_BASE: i64 = -1_000_000_100_000;

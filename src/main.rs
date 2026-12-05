@@ -9,8 +9,10 @@
 mod config;
 mod demo;
 mod emoji;
+mod perf;
 mod session;
 mod store;
+mod thumb;
 mod tg;
 mod ui;
 
@@ -100,6 +102,24 @@ fn init_logging() {
     log::set_max_level(log::LevelFilter::Info);
 }
 
+/// Рендер интерфейса: по умолчанию программный (быстрее старт, меньше памяти),
+/// по настройке — OpenGL. Переменная `SLINT_BACKEND` имеет приоритет.
+fn select_renderer(gpu: bool) {
+    if std::env::var_os("SLINT_BACKEND").is_some() {
+        return;
+    }
+    let pick = |name: &str| {
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name(name.into())
+            .select()
+    };
+    let res = if gpu { pick("femtovg").or_else(|_| pick("software")) } else { pick("software") };
+    if let Err(e) = res {
+        log::warn!("renderer selection failed: {e}");
+    }
+}
+
 fn schedule_snapshot(window: &AppWindow, out: std::path::PathBuf) {
     window.window().set_size(slint::LogicalSize::new(1260.0, 820.0));
     let weak = window.as_weak();
@@ -123,25 +143,45 @@ fn schedule_snapshot(window: &AppWindow, out: std::path::PathBuf) {
 }
 
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let bench = has("--bench");
+    perf::init(bench || has("--perf"));
     migrate_legacy_names();
     init_logging();
     log::info!("Rustgram {} starting", env!("CARGO_PKG_VERSION"));
 
-    let args: Vec<String> = std::env::args().collect();
-    let demo = args.iter().any(|a| a == "--demo");
-    let panel = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--panel="))
-        .unwrap_or_default()
-        .to_string();
+    // `--bench` всегда работает на большой демо-базе.
+    let demo = has("--demo") || bench;
+    let big = has("--big") || bench;
+    let opts = demo.then(|| ui::DemoOpts {
+        panel: args
+            .iter()
+            .find_map(|a| a.strip_prefix("--panel="))
+            .unwrap_or_default()
+            .to_string(),
+        big,
+        bench,
+    });
 
     let settings = config::Settings::load();
-    let db = if demo { "demo.db" } else { "rustgram.db" };
+    select_renderer(settings.gpu || has("--gpu"));
+    let db = match (demo, big) {
+        (false, _) => "rustgram.db",
+        (true, false) => "demo.db",
+        (true, true) => "demo-big.db",
+    };
+    perf::mark("settings loaded");
     let store = Arc::new(store::Store::open(&config::data_dir().join(db))?);
+    perf::mark("database open");
 
     let window = AppWindow::new()?;
-    ui::setup(&window, store, settings, demo.then_some(panel))?;
+    perf::mark("window created");
+    perf::watch_frames(window.window());
+    ui::setup(&window, store, settings, opts)?;
+    perf::mark("ui ready");
     window.show()?;
+    perf::mark("window shown");
     // `--demo --snapshot=out.png`: снимок окна для README и проверки интерфейса.
     if demo && let Some(out) = args.iter().find_map(|a| a.strip_prefix("--snapshot=")) {
         schedule_snapshot(&window, out.into());

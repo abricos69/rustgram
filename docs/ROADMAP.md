@@ -45,23 +45,37 @@ SQLite in WAL mode, mimalloc, fat LTO, local-first chat opening, batched event d
 
 ## Stage 0 — speed foundation
 
-| Item | How | Effort |
+Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 100,000-message chat,
+2,000 messages loaded into the feed). Times are for the UI thread.
+
+| Metric | Before | Now |
 |---|---|---|
-| **Benchmarks and profiling** | `tracing` + `tracing-tracy` 🦀 behind a `profile` feature (absent from regular builds). A `--demo --big` database with 2,000 chats and 100,000 messages. Metrics: time to first frame, chat open, scroll frame time, RAM | S |
-| **Performance budgets** | Chat list visible < 300 ms after launch, chat opens from the database < 50 ms, frame < 8 ms (120 Hz), ≤ 150 MB RAM with a 10,000-message chat open. Every later feature is checked against these numbers | — |
-| **Windowed feed** | The model holds ~300 messages around the viewport and slides while scrolling. A custom `slint::Model` with precise `row_added`/`row_removed` notifications instead of `set_vec`. A new message is a `push`, an edit is a single `set_row_data` | M |
-| **Message preparation off the UI thread** | Graphemes, emoji, entities, reply previews and line widths are computed by the worker when a message is stored; the UI receives a ready structure. The UI thread never touches SQLite | M |
-| **Separate read-only SQLite connection** | WAL allows reads in parallel with writes, so reads never wait for a history sync | S |
-| **Instant photo previews** | Every photo already carries a stripped thumbnail (`PhotoStrippedSize`, type `i`, 100–300 bytes of header-less JPEG). Rebuild the JPEG header from Telegram's template, decode in microseconds and show a blurred preview immediately, with no network — just like the official apps. Same for avatars (`stripped_thumb`). Stored in the database with the message | S |
-| **Downloads without the extra request** | Store the file location (id, access_hash, file_reference, dc_id, sizes) when a message arrives and download directly via `upload.getFile`. On `FILE_REFERENCE_EXPIRED`, refetch the message. Saves one round trip per photo | M |
-| **Visibility-driven loading** | Priorities: visible → ±1 screen → the rest. Anything that scrolled away before its download started is cancelled | S |
-| **Texture cache with a budget** | Byte-sized LRU (`quick_cache` 🦀), around 200 MB RGBA. Off-screen images are evicted; showing them again re-decodes from disk in milliseconds | S |
-| **Parallel chunked downloads** | 512 KB – 1 MB parts, 4–8 requests in flight, separate connections to the file's DC; uploads likewise via `saveBigFilePart`. Large files download several times faster. First check what grammers 0.12 already does, add the rest on top of `upload.getFile` | M |
-| **Small files into a database** | Emoji, avatars and sticker thumbnails (up to ~100 KB) live as BLOBs in a separate `cache.db` instead of thousands of files: SQLite reads small blobs faster than the file system, and Defender doesn't scan them. Large files (photos, videos, documents) stay on disk | M |
-| **Full-text search** | FTS5 with the `trigram` tokenizer (case-insensitive substring search) over `messages.text`, kept in sync by triggers. Milliseconds instead of a full scan | S |
-| **Faster image decoding** | Resize with `fast_image_resize` 🦀 (SIMD) instead of `thumbnail`, straight to display size and premultiplied RGBA. Decoders are already pure Rust: zune-jpeg and image-webp inside `image` | S |
-| **Renderer chosen by numbers** | Compare FemtoVG/OpenGL (current), FemtoVG/WGPU (D3D12) and Skia using the benchmarks above. Skia has the best text and color emoji fonts but adds weight, and building it with the GNU toolchain is uncertain. Keep the software renderer as a fallback for machines without a GPU | S |
-| **Build flags** | `panic = "abort"`. An optional second build with `-C target-cpu=x86-64-v3` (AVX2) speeds up SIMD decoders but won't run on CPUs older than ~2013 | S |
+| Local search | 250–340 ms | **4–11 ms** |
+| Load 100 older messages | 1–21 ms, growing with the feed | **~1.2 ms, constant** |
+| Reopen a chat with 2,000 loaded messages | 22 ms | **~1 ms** |
+| Server refresh of an open chat | full rebuild | **0.03 ms** (changed rows only) |
+| Window created | ~320 ms | **~170–230 ms** |
+| Memory (RSS) | 142 MB | **48 MB** |
+
+| Item | How | Status |
+|---|---|---|
+| **Benchmarks** | Own zero-cost `perf` module (`--perf`, `--bench`): spans, startup marks, frame times, CPU and RSS. `--demo --big` builds the big database once. Tracy can be added later behind a feature if needed | ✅ |
+| **Performance budgets** | Chat list visible < 300 ms after launch, chat opens < 50 ms, any UI-thread step < 8 ms (120 Hz), ≤ 150 MB RAM with a 10,000-message chat open | ✅ tracked |
+| **Incremental feed** | Custom `slint::Model` (`FeedModel`): older pages are inserted at the top with one `row_added` notification; a server refresh patches only the rows that changed | ✅ |
+| **Software renderer by default** | Slint's software renderer looks identical, starts ~150 ms faster and saves ~70 MB of RAM (no OpenGL driver). *Settings → Hardware acceleration* switches to OpenGL (FemtoVG) for very large screens | ✅ |
+| **Separate read-only SQLite connection** | WAL lets reads run in parallel with writes, so the UI never waits for a history sync | ✅ |
+| **Full-text search** | FTS5 (`unicode61`), contentless: the text isn't duplicated. Row keys are ordered by message date, so "newest first" is an index walk that stops after N hits | ✅ |
+| **Instant photo previews** | Stripped thumbnails (100–300 bytes inside the message) are stored with the message and shown blurred immediately, before any download | ✅ |
+| **Downloads without the extra request** | The file location (DC + `InputFileLocation`) is stored with the message; photos download straight from the right DC. On an expired file reference the message is refetched once | ✅ |
+| **Visibility-driven loading** | `ListView` only creates rows that are on screen, so a row asks for its image when it appears. The worker queue is LIFO and drops requests from chats that were closed | ✅ |
+| **Texture cache with a budget** | 160 MB LRU; other chats are evicted first | ✅ |
+| **Parallel chunked downloads** | grammers 0.12 already downloads files over 10 MB with 4 parallel workers. Left: progress, queue and cancel (Stage 6) | ✅ built in |
+| **Windowed feed** | Not needed at current numbers (48 MB with 2,000 loaded messages). Revisit if memory grows | ⏸ |
+| **Small files into a database** | Emoji, avatars and sticker thumbnails as BLOBs in `cache.db` instead of thousands of files | ⏳ |
+| **Lazy avatars** | Avatars are decoded at 160 px for every chat at startup; decode on visibility and at display size instead | ⏳ |
+| **Faster image resizing** | `fast_image_resize` (SIMD) instead of `thumbnail` — runs on the worker, so measure first | ⏳ |
+| **Startup** | `AppWindow::new()` still takes ~170 ms; profile Slint backend and font initialization | ⏳ |
+| **Build flags** | `panic = "abort"` was dropped: a panic in one background task would then kill the whole client. A separate `x86-64-v3` build stays optional | — |
 
 ## Stage 1 — live media
 
@@ -138,7 +152,7 @@ SQLite in WAL mode, mimalloc, fat LTO, local-first chat opening, batched event d
 | Area | Choice | |
 |---|---|---|
 | Protocol | grammers | 🦀 |
-| UI | Slint (renderer picked by Stage 0 benchmarks) | 🦀 |
+| UI | Slint, software renderer by default, OpenGL optional | 🦀 |
 | Database and search | SQLite (WAL, FTS5 trigram) via rusqlite | ⚙️ |
 | Allocator | mimalloc | ⚙️ |
 | JPEG / WebP / PNG | zune-jpeg, image-webp, png (via `image`) | 🦀 |
@@ -163,7 +177,7 @@ complete replacement exists, rlottie and libvpx go away.
 
 ## Order of work
 
-1. All of Stage 0: benchmarks → windowed feed → previews and downloads → caches and search.
+1. Finish Stage 0: small-file cache, lazy avatars, startup profiling.
 2. Animation engine → TGS → voice → MP4 → WebM → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.

@@ -202,6 +202,16 @@ component Bubble inherits VerticalLayout {
     padding-bottom: 1px;
     spacing: 4px;
 
+    // Картинка ещё не загружена — просим её, как только строка появилась на экране:
+    // ListView создаёт элементы только для видимых строк.
+    function want-image() {
+        if root.m.has-image && !root.m.image-loaded && !root.m.downloading {
+            App.request-image(root.m.id);
+        }
+    }
+    init => { self.want-image(); }
+    changed m => { self.want-image(); }
+
     // Картинка без подписи: время рисуется прямо на фото.
     private property <bool> img-only: root.m.has-image && root.m.text == "" && root.m.reply-id == 0 && root.m.fwd == "" && !root.m.show-sender;
     // Стикер без «пузыря».
@@ -403,7 +413,13 @@ component Bubble inherits VerticalLayout {
                         height: parent.height;
                         image-fit: root.m.media-kind == 4 ? contain : cover;
                     }
-                    if !root.m.image-loaded: Image {
+                    if !root.m.image-loaded && root.m.has-thumb: Image {
+                        source: root.m.thumb;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: cover;
+                    }
+                    if !root.m.image-loaded && !root.m.has-thumb: Image {
                         source: @image-url("icons/tg/image.svg");
                         width: 40px;
                         colorize: #ffffff40;
@@ -514,7 +530,13 @@ component Bubble inherits VerticalLayout {
                             height: parent.height;
                             image-fit: root.m.media-kind == 4 ? contain : cover;
                         }
-                        if !root.m.image-loaded: Image {
+                        if !root.m.image-loaded && root.m.has-thumb: Image {
+                            source: root.m.thumb;
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: cover;
+                        }
+                        if !root.m.image-loaded && !root.m.has-thumb: Image {
                             source: @image-url("icons/tg/image.svg");
                             width: 40px;
                             colorize: #ffffff40;

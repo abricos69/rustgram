@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use grammers_client::client::{LoginToken, PasswordToken};
-use grammers_client::media::{Downloadable, Media};
+use grammers_client::media::{Downloadable, Media, PhotoSize};
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::{Dialog, Peer};
 use grammers_client::update::Update;
@@ -254,6 +254,9 @@ struct Shared {
     /// Когда последний раз отправляли «печатает…» по чатам.
     typing_sent: Mutex<HashMap<i64, Instant>>,
     images: Semaphore,
+    /// Очередь картинок для ленты: обслуживается с конца (LIFO), чтобы первым
+    /// грузилось то, что пользователь видит сейчас, а не то, что уже пролистал.
+    image_queue: Mutex<Vec<(i64, i32)>>,
     /// Чаты, история которых сейчас скачивается целиком.
     syncing: Mutex<HashSet<i64>>,
     /// Документы стикеров и GIF для панели (индекс = id в интерфейсе).
@@ -446,6 +449,7 @@ async fn worker_main(
         self_deleted: Mutex::new(HashSet::new()),
         typing_sent: Mutex::new(HashMap::new()),
         images: Semaphore::new(4),
+        image_queue: Mutex::new(Vec::new()),
         syncing: Mutex::new(HashSet::new()),
         picker_docs: Mutex::new(Vec::new()),
     });
@@ -832,6 +836,15 @@ impl Worker {
             }
             other => {
                 let Some(ctx) = self.ctx.clone() else { return };
+                // Открытый чат запоминаем сразу, до запуска задач: по нему
+                // очередь картинок отбрасывает запросы из закрытых чатов.
+                match &other {
+                    Cmd::OpenChat(chat) | Cmd::JumpTo { chat, .. } => {
+                        ctx.sh.open_chat.store(*chat, Ordering::Relaxed)
+                    }
+                    Cmd::CloseChat => ctx.sh.open_chat.store(0, Ordering::Relaxed),
+                    _ => {}
+                }
                 tokio::spawn(run_cmd(ctx, other));
             }
         }
@@ -860,7 +873,12 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::MarkRead(chat) => ctx.mark_read(chat, true).await,
         Cmd::ReadAll => read_all(&ctx).await,
         Cmd::Download { chat, id, open } => download(&ctx, chat, id, open).await,
-        Cmd::LoadImage { chat, id } => load_image(&ctx, chat, id).await,
+        Cmd::LoadImage { chat, id } => {
+            if let Ok(mut q) = ctx.sh.image_queue.lock() {
+                q.push((chat, id));
+            }
+            load_next_image(&ctx).await
+        }
         Cmd::Typing(chat) => ctx.send_typing(chat).await,
         Cmd::SearchServer { chat, query } => search_server(&ctx, chat, query).await,
         Cmd::RefreshDialogs => {
@@ -1339,6 +1357,11 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         } else {
             classify_media(m)
         };
+    let (thumb, media_loc) = if media_kind.is_inline_image() {
+        m.media().map(|md| media_thumb_loc(&md)).unwrap_or_default()
+    } else {
+        Default::default()
+    };
     MsgRow {
         chat_id,
         id: m.id(),
@@ -1366,6 +1389,8 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         edits: 0,
         service,
         grouped_id,
+        thumb,
+        media_loc,
     }
 }
 
@@ -2110,46 +2135,120 @@ async fn get_media(ctx: &Ctx, chat: i64, id: i32) -> anyhow::Result<Media> {
     msg.media().ok_or_else(|| anyhow::anyhow!("в сообщении нет файла"))
 }
 
-async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
+/// Какой размер фото качать для ленты: ~800 px («x») — быстро и чётко.
+fn pick_photo_size(thumbs: &[PhotoSize]) -> Option<&PhotoSize> {
+    let ok = |t: &&PhotoSize| t.to_raw_input_location().is_some();
+    thumbs
+        .iter()
+        .filter(ok)
+        .find(|t| t.photo_type() == "x")
+        .or_else(|| thumbs.iter().filter(ok).max_by_key(|t| t.size()))
+}
+
+/// Stripped-превью и адрес файла картинки для ленты (фото, статичный стикер).
+fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
+    match media {
+        Media::Photo(p) => {
+            let thumbs = p.thumbs();
+            let thumb = thumbs
+                .iter()
+                .find_map(|t| match t {
+                    PhotoSize::Stripped(s) => Some(s.bytes.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let loc = pick_photo_size(&thumbs).and_then(|t| t.to_raw_input_location());
+            (thumb, pack_loc(p.dc_id(), loc))
+        }
+        Media::Sticker(s) => (
+            Vec::new(),
+            pack_loc(s.document.dc_id(), s.document.to_raw_input_location()),
+        ),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+/// DC (4 байта LE) + TL-сериализованный `InputFileLocation`.
+fn pack_loc(dc: Option<i32>, loc: Option<tl::enums::InputFileLocation>) -> Vec<u8> {
+    use tl::Serializable;
+    match (dc, loc) {
+        (Some(dc), Some(loc)) => {
+            let mut v = dc.to_le_bytes().to_vec();
+            v.extend(loc.to_bytes());
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Файл по сохранённому адресу: качается сразу из нужного DC, без запроса самого сообщения.
+struct StoredFile {
+    dc: i32,
+    loc: tl::enums::InputFileLocation,
+}
+
+impl StoredFile {
+    fn unpack(b: &[u8]) -> Option<Self> {
+        use tl::Deserializable;
+        let dc = i32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+        let loc = tl::enums::InputFileLocation::from_bytes(b.get(4..)?).ok()?;
+        Some(Self { dc, loc })
+    }
+}
+
+impl Downloadable for StoredFile {
+    fn to_raw_input_location(&self) -> Option<tl::enums::InputFileLocation> {
+        Some(self.loc.clone())
+    }
+    fn dc_id(&self) -> Option<i32> {
+        Some(self.dc)
+    }
+}
+
+/// Взять из очереди самую свежую картинку и загрузить её.
+async fn load_next_image(ctx: &Ctx) {
     let Ok(_permit) = ctx.sh.images.acquire().await else { return };
+    let Some((chat, id)) = ctx.sh.image_queue.lock().ok().and_then(|mut q| q.pop()) else {
+        return;
+    };
+    // Чат уже закрыт — не тратим сеть; при повторном открытии запрос придёт снова.
+    if chat != ctx.sh.open_chat.load(Ordering::Relaxed) {
+        return;
+    }
+    load_image(ctx, chat, id).await;
+}
+
+async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     let Some(row) = ctx.store.get_message(chat, id) else { return };
     let ext = if row.media_kind == MediaKind::Sticker { "webp" } else { "jpg" };
     let cache = config::media_dir().join(format!("{chat}_{id}.{ext}"));
     if !cache.exists() {
-        let media = match get_media(ctx, chat, id).await {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!("image {chat}/{id}: {e}");
+        let tmp = cache.with_extension("part");
+        // 1. По адресу, сохранённому вместе с сообщением, — без лишнего запроса.
+        let mut done = false;
+        if let Some(f) = StoredFile::unpack(&row.media_loc) {
+            match ctx.client.download_media(&f, &tmp).await {
+                Ok(()) => done = true,
+                Err(e) => log::info!("image {chat}/{id}: stored location failed ({e}), refetching"),
+            }
+        }
+        // 2. Адреса нет или ссылка на файл устарела — берём сообщение заново.
+        if !done {
+            let media = match get_media(ctx, chat, id).await {
+                Ok(m) => m,
+                Err(e) => {
+                    log::warn!("image {chat}/{id}: {e}");
+                    return;
+                }
+            };
+            let (_, loc) = media_thumb_loc(&media);
+            let Some(f) = StoredFile::unpack(&loc) else { return };
+            ctx.store.set_media_loc(chat, id, &loc);
+            if let Err(e) = ctx.client.download_media(&f, &tmp).await {
+                log::warn!("download image {chat}/{id}: {e}");
+                let _ = std::fs::remove_file(&tmp);
                 return;
             }
-        };
-        let tmp = cache.with_extension("part");
-        let res = match &media {
-            Media::Photo(p) => {
-                // Берём ~800px вариант: быстро грузится и хорошо выглядит.
-                let thumbs = p.thumbs();
-                let pick = thumbs
-                    .iter()
-                    .filter(|t| t.to_raw_input_location().is_some())
-                    .find(|t| t.photo_type() == "x")
-                    .or_else(|| {
-                        thumbs
-                            .iter()
-                            .filter(|t| t.to_raw_input_location().is_some())
-                            .max_by_key(|t| t.size())
-                    });
-                match pick {
-                    Some(t) => ctx.client.download_media(t, &tmp).await,
-                    None => ctx.client.download_media(p, &tmp).await,
-                }
-            }
-            Media::Sticker(s) => ctx.client.download_media(&s.document, &tmp).await,
-            _ => return,
-        };
-        if let Err(e) = res {
-            log::warn!("download image {chat}/{id}: {e}");
-            let _ = std::fs::remove_file(&tmp);
-            return;
         }
         let _ = std::fs::rename(&tmp, &cache);
     }

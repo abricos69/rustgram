@@ -93,6 +93,9 @@ export struct MessageItem {
     has-image: bool,
     image-loaded: bool,
     image: image,
+    // Размытое превью из самого сообщения, пока фото не скачано.
+    has-thumb: bool,
+    thumb: image,
     img-w: length,
     img-h: length,
     downloading: bool,
@@ -216,6 +219,7 @@ export global App {
     in-out property <bool> save-edits: true;
     in-out property <bool> show-deleted: true;
     in-out property <bool> auto-photos: true;
+    in-out property <bool> gpu: false;
     in property <string> stats;
     in property <string> data-path;
     in property <string> read-all-progress;
@@ -297,6 +301,8 @@ export global App {
     callback download(int);
     callback open-file(int);
     callback load-image(int);
+    // Строка с картинкой появилась на экране — загрузить, если включена автозагрузка.
+    callback request-image(int);
     callback show-versions(int);
     callback goto-message(int);
 

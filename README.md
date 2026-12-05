@@ -43,14 +43,22 @@ and adds the privacy features power users actually want.
 | Layer | Technology |
 |---|---|
 | Protocol | [grammers](https://github.com/Lonami/grammers) — MTProto implemented in pure Rust, no TDLib |
-| UI | [Slint](https://slint.dev) — native GPU rendering, ahead-of-time compiled UI, virtualized lists |
-| Storage | SQLite in WAL mode — one database for session, messages, deletions and edits |
+| UI | [Slint](https://slint.dev) — ahead-of-time compiled UI, virtualized lists; a fast software renderer by default (~50 MB RAM), OpenGL optional |
+| Storage | SQLite in WAL mode with a separate read connection and FTS5 full-text search |
 | Concurrency | tokio — network and disk never block the UI; updates are coalesced into batches |
 | Allocator | mimalloc |
 | Build | Rust 2024, fat LTO, single codegen unit |
 
-Opening a chat is instant: the local copy is shown first, then quietly refreshed from the server.
-The chat list at startup is read from the database as well.
+Opening a chat is instant: the local copy is shown first, then quietly refreshed from the server —
+only the rows that actually changed are redrawn. Photos show a blurred preview straight from the message
+while the full image downloads directly from the right data center, and only for what is on screen.
+
+Measured on a 100,000-message chat: local search in **4–11 ms**, loading 100 older messages in
+**~1.2 ms**, **48 MB** of RAM. Run the benchmark yourself:
+
+```powershell
+rustgram.exe --bench   # builds a big demo database once, writes results to data\rustgram.log
+```
 
 Performance work is ongoing — see the [roadmap](docs/ROADMAP.md) for the speed budgets
 and what comes next (animated stickers, video, voice messages, formatting, reactions).

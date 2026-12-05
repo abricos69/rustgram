@@ -93,6 +93,9 @@ pub struct Settings {
     pub show_deleted: bool,
     /// Автоматически загружать фото в открытом чате.
     pub auto_photos: bool,
+    /// Рисовать интерфейс видеокартой (OpenGL). По умолчанию — процессором:
+    /// так клиент запускается быстрее и занимает на ~70 МБ меньше памяти.
+    pub gpu: bool,
     /// Базовый размер шрифта.
     pub font_size: f32,
     /// Недавно использованные эмодзи (для панели).
@@ -109,6 +112,7 @@ impl Default for Settings {
             save_edits: true,
             show_deleted: true,
             auto_photos: true,
+            gpu: false,
             font_size: 15.0,
             recent_emoji: Vec::new(),
         }
