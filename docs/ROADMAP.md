@@ -83,17 +83,29 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 
 ## Stage 1 — live media
 
-| Item | How | Effort |
+Measured with `rustgram.exe --bench` (4 animated stickers on screen, 30 fps, software renderer):
+
+| Metric | Value |
+|---|---|
+| Render all frames of a sticker (once, in the background) | **3–13 ms** |
+| Serve one frame to the UI (LZ4 decompression) | **~0.09 ms** |
+| CPU while 4 stickers play | **+5.5% of one core** over idle (was +11% before the pre-rendered background) |
+| Memory | **+3 MB** |
+
+| Item | How | Status |
 |---|---|---|
-| **Shared animation engine** | One ticker for the whole app; only visible items animate; everything pauses when the window is minimized. Decoding runs on a pool of 2–4 background threads. **Frame cache**: a sticker is rendered once at display size, frames are compressed with `lz4_flex` 🦀 as deltas to the previous frame and written to disk; replaying is decompression only. Identical stickers in the feed share one frame stream. TGS, WebM, GIFs, reactions and custom emoji all run on this engine | M |
-| Animated stickers (TGS) and animated emoji | gzip via `flate2` with the `zlib-rs` 🦀 backend. Rendering with **rlottie** ⚙️ — the engine Telegram Desktop uses, best TGS compatibility — built statically with MSYS2 gcc. No complete pure-Rust Lottie renderer exists yet: `velato` requires vello/wgpu, `rasterlottie` supports a subset. The engine sits behind a trait so it can be swapped later | L |
-| Video stickers and video emoji (WebM VP9 with alpha) | `matroska-demuxer` 🦀 + **libvpx** ⚙️ (C, builds with gcc) decoding both the color stream and the alpha stream (BlockAdditional). Frames go into the same frame cache | M |
-| GIFs and videos (MP4 H.264/HEVC) | **Media Foundation** ⚙️ through Microsoft's official `windows` crate: hardware decoding (DXVA), no DLLs, no binary growth. Decode straight to display size; NV12 → RGBA with `yuvutils-rs` 🦀 (SIMD). Muted autoplay in the feed. Windows N editions lack the codec — suggest the Media Feature Pack there | L |
-| Voice messages | `ogg` 🦀 + `opus-decoder` 🦀 (passes the official Opus test vectors) → `rubato` 🦀 (resampling to the device rate) → `cpal` 🦀 (WASAPI). Pitch-preserving 1.5×/2× speed via `wsola` 🦀. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file | M |
-| Round video messages | Same video engine; circular clipping in Slint; audio through the same `cpal` output | M |
-| Albums | `grouped_id` is already stored. Mosaic layout following Telegram's algorithm; stripped thumbnails while photos load | M |
-| Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video through the same engine | M |
-| Voice recording (optional) | `cpal` capture + Opus encoding. There is no pure-Rust encoder on par with libopus, so this needs libopus ⚙️ | M |
+| **Shared animation engine** | One app-wide 30 fps ticker (`App.anim-tick`) that runs only while the open chat has animations and the window is visible. Each visible row derives its frame from the tick, so all stickers change frames in a single redraw, and rows off screen cost nothing. **Frame cache**: a sticker is rendered once at display size in the background; frames are stored LZ4-compressed (3–20% of raw) in a 64 MB per-chat budget; playback is decompression only | ✅ |
+| **Pre-rendered window background** | Profiling the animation showed the real cost: two 1000×1000 radial gradients recomputed per pixel under every dirty region. The background (color, dot pattern, glows) is now rendered once per window size on a background thread (~9 ms) and blitted. Also speeds up scrolling and hover redraws | ✅ |
+| Animated stickers (TGS) | gzip via `flate2` + `zlib-rs` 🦀; rendering with **ThorVG 1.1** ⚙️ (`thorvg-sys`, Lottie loader only, compiled from vendored sources with `cc` — no cmake). Chosen over rlottie: newer, faster, full Lottie spec. Stickers load by visibility and play at 30 fps | ✅ |
+| Animated emoji | Same pipeline as stickers | ⏳ |
+| Loop setting | Like Telegram's "Loop animated stickers": play once and stop to save CPU | ⏳ optional |
+| Video stickers and video emoji (WebM VP9 with alpha) | `matroska-demuxer` 🦀 + **libvpx** ⚙️ (C, builds with gcc) decoding both the color stream and the alpha stream (BlockAdditional). Frames go into the same frame cache | ⏳ M |
+| GIFs and videos (MP4 H.264/HEVC) | **Media Foundation** ⚙️ through Microsoft's official `windows` crate: hardware decoding (DXVA), no DLLs, no binary growth. Decode straight to display size; NV12 → RGBA with `yuvutils-rs` 🦀 (SIMD). Muted autoplay in the feed. Windows N editions lack the codec — suggest the Media Feature Pack there | ⏳ L |
+| Voice messages | `ogg` 🦀 + `opus-decoder` 🦀 (passes the official Opus test vectors) → `rubato` 🦀 (resampling to the device rate) → `cpal` 🦀 (WASAPI). Pitch-preserving 1.5×/2× speed via `wsola` 🦀. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file | ⏳ M |
+| Round video messages | Same video engine; circular clipping in Slint; audio through the same `cpal` output | ⏳ M |
+| Albums | `grouped_id` is already stored. Mosaic layout following Telegram's algorithm; stripped thumbnails while photos load | ⏳ M |
+| Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video through the same engine | ⏳ M |
+| Voice recording (optional) | `cpal` capture + Opus encoding. There is no pure-Rust encoder on par with libopus, so this needs libopus ⚙️ | ⏳ M |
 
 ## Stage 2 — messages like in Telegram
 
@@ -162,9 +174,9 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 | JPEG / WebP / PNG | zune-jpeg, image-webp, png (via `image`) | 🦀 |
 | Resizing | fast_image_resize | 🦀 ✅ |
 | In-memory cache | quick_cache | 🦀 |
-| Frame compression | lz4_flex | 🦀 |
+| Frame compression | lz4_flex | 🦀 ✅ |
 | gzip (TGS, wallpapers) | flate2 + zlib-rs | 🦀 |
-| Lottie (TGS) | rlottie | ⚙️ |
+| Lottie (TGS) | ThorVG (`thorvg-sys`) | ⚙️ ✅ |
 | VP9 + alpha (video stickers) | matroska-demuxer + libvpx | 🦀 + ⚙️ |
 | H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 |
 | Opus (voice) | ogg + opus-decoder | 🦀 |
@@ -177,12 +189,12 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 Skia only if Stage 0 benchmarks show a gain worth the extra size and build complexity.
 
 **Revisited every six months:** pure-Rust Lottie (`velato`, `rasterlottie`) and VP9 decoders — once a
-complete replacement exists, rlottie and libvpx go away.
+complete replacement exists, ThorVG and libvpx go away.
 
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. Animation engine → TGS → voice → MP4 → WebM → albums → media viewer.
+2. ~~Animation engine → TGS~~ ✅ → voice → MP4 → WebM → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 

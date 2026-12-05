@@ -5,6 +5,8 @@ use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store, now_ts};
 
 pub const SAVED: i64 = 777;
 pub const ALICE: i64 = 1001;
+/// Чат с анимированными стикерами.
+pub const STICKERS: i64 = 1006;
 
 fn chat(id: i64, name: &str, kind: ChatKind, text: &str, ago: i64, unread: i32) -> ChatRow {
     ChatRow {
@@ -54,6 +56,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     a2.folder_id = 1;
     chats.push(a1);
     chats.push(a2);
+    chats.push(seed_stickers(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -140,6 +143,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         c.photo_id = 5_000 + i;
         chats.push(c);
     }
+    chats.push(seed_stickers(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -192,6 +196,28 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
 }
 
 const CHANNEL_BASE: i64 = -1_000_000_100_000;
+
+/// Чат с анимированными стикерами: сообщения в базе, TGS — в кэше медиа
+/// (в демо нет сети, поэтому файлы кладутся заранее).
+fn seed_stickers(store: &Store) -> ChatRow {
+    let emoji = ["🎉", "🚀", "😎", "🔥", "👍", "❤️", "🥳", "✨"];
+    let mut msgs = vec![msg(STICKERS, 1, false, "Стикеры", 900, "Анимированные стикеры играют прямо в ленте 👇")];
+    for (i, e) in emoji.iter().enumerate() {
+        let id = 2 + i as i32;
+        let mut m = msg(STICKERS, id, i % 2 == 1, if i % 2 == 1 { "Вы" } else { "Стикеры" }, 800 - i as i64 * 20, "");
+        m.media_kind = MediaKind::AnimatedSticker;
+        m.media_desc = (*e).into();
+        m.media_w = 512;
+        m.media_h = 512;
+        let path = crate::tg::media_cache_path(STICKERS, id, MediaKind::AnimatedSticker);
+        if !path.exists() {
+            let _ = std::fs::write(path, crate::anim::gzip(crate::anim::demo_lottie(i as u32).as_bytes()));
+        }
+        msgs.push(m);
+    }
+    store.upsert_messages(&msgs, false);
+    chat(STICKERS, "Стикеры", ChatKind::User, "✨ Стикер", 640, 0)
+}
 
 /// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.
 fn seed_avatars(chats: &[ChatRow]) {

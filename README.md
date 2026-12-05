@@ -32,7 +32,8 @@ and adds the privacy features power users actually want.
   an entire conversation into the local database for instant offline search.
 - ✅ **Read everything** — all chats, groups, channels, mentions and reactions with a single click
   (toolbar or tray menu).
-- 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel.
+- 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel; **animated stickers play right in
+  the chat** (rendered once, replayed from a compressed frame cache).
 - 👤 Contact profile panel, built-in photo viewer, Telegram folders and archive,
   server-side and local search (including deleted messages), reply / edit / delete / forward / copy,
   file and photo sending, downloads, Windows notifications, tray icon, drafts,
@@ -120,14 +121,29 @@ online before the client sends the offline status.
 - A deleted message can only be shown if the client received it before deletion
   (it was running or had seen that chat earlier).
 - Secret chats and calls are not supported (grammers doesn't implement them).
-- Video, voice messages and animated stickers currently open in the system player —
-  in-app playback is the next milestone.
+- Video, voice messages and video stickers currently open in the system player
+  (animated TGS stickers already play in the chat) — in-app playback is the next milestone.
 - New accounts can only be registered in the official app.
 
 ## Building from source
 
 Requires stable Rust. On Windows either toolchain works:
 `x86_64-pc-windows-gnu` with gcc from MSYS2, or `x86_64-pc-windows-msvc` with Visual Studio Build Tools.
+
+Animated stickers are rendered by [ThorVG](https://www.thorvg.org), compiled from source during the build.
+Its Rust bindings are generated with bindgen, which needs **libclang**. With MSYS2:
+
+```bash
+pacman -S mingw-w64-ucrt-x86_64-clang-libs
+```
+
+and point the build at it, e.g. in `.cargo/config.toml`:
+
+```toml
+[env]
+LIBCLANG_PATH = "C:/msys64/ucrt64/bin"
+BINDGEN_EXTRA_CLANG_ARGS = "-IC:/msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/include -IC:/msys64/ucrt64/include"
+```
 
 ```
 src/
@@ -138,6 +154,12 @@ src/
   ui.rs       — glue between the UI and the worker
   config.rs   — settings and paths
   emoji.rs    — Telegram-style emoji images
+  anim.rs     — animated stickers: ThorVG rendering, LZ4 frame cache
+  background.rs — window background pre-rendered per window size
+  cache.rs    — SQLite cache for small files (emoji, avatars)
+  loader.rs   — background avatar loading
+  perf.rs     — benchmarks (--perf, --bench)
+  thumb.rs    — instant blurred photo previews
   demo.rs     — sample data for --demo
 ui/           — Slint UI (*.slint) and icons
 ```

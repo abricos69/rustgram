@@ -35,6 +35,9 @@ ureq = { version = "3.5.2", default-features = false, features = ["native-tls"] 
 emojis = "0.9.1"
 unicode-segmentation = "1.13.3"
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["image"] }
+thorvg-sys = { version = "0.4.0", default-features = false, features = ["vendored", "lottie"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 
 [build-dependencies]
 slint-build = "1.19.1"

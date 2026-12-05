@@ -214,8 +214,16 @@ component Bubble inherits VerticalLayout {
 
     // Картинка без подписи: время рисуется прямо на фото.
     private property <bool> img-only: root.m.has-image && root.m.text == "" && root.m.reply-id == 0 && root.m.fwd == "" && !root.m.show-sender;
-    // Стикер без «пузыря».
-    private property <bool> bare: (root.img-only && root.m.media-kind == 4 && !root.m.deleted) || root.m.jumbo;
+    // Стикер (статичный, анимированный, видео) — без «пузыря».
+    private property <bool> sticker: root.m.media-kind == 4 || root.m.media-kind == 9 || root.m.media-kind == 11;
+    private property <bool> bare: (root.img-only && root.sticker && !root.m.deleted) || root.m.jumbo;
+
+    // Кадр анимированного стикера — от общего тикера приложения (App.anim-tick):
+    // все стикеры меняют кадр в одной перерисовке. Привязка вычисляется только
+    // для видимых строк, поэтому стикеры за пределами экрана ничего не стоят.
+    private property <int> frame: root.m.anim
+        ? Math.mod(Math.floor(App.anim-tick * 1000 / 30 / Math.max(root.m.anim-ms, 16)), Math.max(root.m.anim-frames, 1))
+        : 0;
 
     if root.first: HorizontalLayout {
         alignment: center;
@@ -408,10 +416,10 @@ component Bubble inherits VerticalLayout {
                     height: root.m.img-h;
                     background: root.bare ? transparent : #00000030;
                     if root.m.image-loaded: Image {
-                        source: root.m.image;
+                        source: root.m.anim ? App.anim-frame(root.m.id, root.frame) : root.m.image;
                         width: parent.width;
                         height: parent.height;
-                        image-fit: root.m.media-kind == 4 ? contain : cover;
+                        image-fit: root.sticker ? contain : cover;
                     }
                     if !root.m.image-loaded && root.m.has-thumb: Image {
                         source: root.m.thumb;
@@ -419,7 +427,13 @@ component Bubble inherits VerticalLayout {
                         height: parent.height;
                         image-fit: cover;
                     }
-                    if !root.m.image-loaded && !root.m.has-thumb: Image {
+                    if !root.m.image-loaded && root.m.media-kind == 9: Text {
+                        text: root.m.media-title;
+                        font-size: 64px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
                         source: @image-url("icons/tg/image.svg");
                         width: 40px;
                         colorize: #ffffff40;
@@ -523,12 +537,12 @@ component Bubble inherits VerticalLayout {
                         height: root.m.img-h;
                         border-radius: 12px;
                         clip: true;
-                        background: root.m.media-kind == 4 ? transparent : #00000030;
+                        background: root.sticker ? transparent : #00000030;
                         if root.m.image-loaded: Image {
-                            source: root.m.image;
+                            source: root.m.anim ? App.anim-frame(root.m.id, root.frame) : root.m.image;
                             width: parent.width;
                             height: parent.height;
-                            image-fit: root.m.media-kind == 4 ? contain : cover;
+                            image-fit: root.sticker ? contain : cover;
                         }
                         if !root.m.image-loaded && root.m.has-thumb: Image {
                             source: root.m.thumb;
@@ -536,7 +550,13 @@ component Bubble inherits VerticalLayout {
                             height: parent.height;
                             image-fit: cover;
                         }
-                        if !root.m.image-loaded && !root.m.has-thumb: Image {
+                        if !root.m.image-loaded && root.m.media-kind == 9: Text {
+                            text: root.m.media-title;
+                            font-size: 64px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if !root.m.image-loaded && !root.m.has-thumb && root.m.media-kind != 9: Image {
                             source: @image-url("icons/tg/image.svg");
                             width: 40px;
                             colorize: #ffffff40;
@@ -553,13 +573,13 @@ component Bubble inherits VerticalLayout {
                         }
                     }
 
-                    if root.m.media-kind == 9: Text {
+                    if root.m.media-kind == 11: Text {
                         text: root.m.media-title;
                         font-size: 64px;
                         horizontal-alignment: center;
                     }
 
-                    if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10: MediaRow {
+                    if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10 && root.m.media-kind != 11: MediaRow {
                         m: root.m;
                     }
 

@@ -205,9 +205,10 @@ fn text_width(s: &str) -> f32 {
 
 /// Размер картинки в ленте с сохранением пропорций.
 fn fit_size(w: i32, h: i32, kind: MediaKind) -> (f32, f32) {
-    let (max_w, max_h) = if kind == MediaKind::Sticker { (180.0, 180.0) } else { (360.0, 380.0) };
+    let sticker = kind.is_sticker();
+    let (max_w, max_h) = if sticker { (STICKER, STICKER) } else { (360.0, 380.0) };
     let (w, h) = if w <= 0 || h <= 0 { (max_w, max_w * 0.75) } else { (w as f32, h as f32) };
-    let scale = (max_w / w).min(max_h / h).min(if kind == MediaKind::Sticker { 1.0 } else { 2.0 });
+    let scale = (max_w / w).min(max_h / h).min(if sticker { 1.0 } else { 2.0 });
     let (fw, fh) = (w * scale, h * scale);
     (fw.max(80.0), fh.max(60.0))
 }
@@ -288,6 +289,60 @@ impl FeedModel {
         }
         self.notify.row_added(0, n);
     }
+}
+
+// ═══════════════════════════ анимации ═══════════════════════════
+
+/// Размер стикера в ленте, логические пиксели.
+const STICKER: f32 = 180.0;
+/// Сколько памяти могут занимать сжатые кадры анимаций открытого чата.
+const ANIM_BUDGET: usize = 64 << 20;
+
+/// Кадры анимированных стикеров открытого чата. Живут вне состояния `Ui`:
+/// их читает Slint прямо во время отрисовки (`anim-frame`), а в этот момент
+/// состояние `Ui` может быть занято.
+#[derive(Default)]
+struct AnimStore {
+    chat: i64,
+    map: HashMap<i32, Arc<crate::anim::Frames>>,
+    order: Vec<i32>,
+    bytes: usize,
+}
+
+thread_local! {
+    static ANIMS: RefCell<AnimStore> = RefCell::new(AnimStore::default());
+    /// Замеры: сколько раз и как долго Slint запрашивал кадры.
+    static ANIM_CALLS: Cell<(u32, Duration)> = const { Cell::new((0, Duration::ZERO)) };
+}
+
+/// Сменился открытый чат: кадры прежнего больше не нужны.
+fn anims_reset(chat: i64) {
+    ANIMS.with(|a| *a.borrow_mut() = AnimStore { chat, ..Default::default() });
+}
+
+fn anims_insert(chat: i64, id: i32, frames: Arc<crate::anim::Frames>) {
+    ANIMS.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.chat != chat {
+            return;
+        }
+        a.bytes += frames.bytes;
+        if let Some(old) = a.map.insert(id, frames) {
+            a.bytes -= old.bytes;
+        } else {
+            a.order.push(id);
+        }
+        while a.bytes > ANIM_BUDGET && a.order.len() > 1 {
+            let victim = a.order.remove(0);
+            if let Some(f) = a.map.remove(&victim) {
+                a.bytes -= f.bytes;
+            }
+        }
+    });
+}
+
+fn anim_info(id: i32) -> Option<(i32, i32)> {
+    ANIMS.with(|a| a.borrow().map.get(&id).map(|f| (f.len() as i32, f.frame_ms())))
 }
 
 // ═══════════════════════════ кэш картинок ═══════════════════════════
@@ -382,6 +437,12 @@ struct Ui {
     avatars: ImageCache<i64>,
     avatar_requested: HashSet<i64>,
     avatar_loader: crate::loader::AvatarLoader,
+    /// Канал событий (для фоновой работы самого интерфейса, например в демо).
+    sink: EventSink,
+    /// Последний сообщённый воркеру размер стикеров, px.
+    sent_sticker_px: u32,
+    /// Отложенная перерисовка фона после изменения размера окна.
+    bg_timer: slint::Timer,
     typing: HashMap<i64, (String, Instant)>,
     statuses: HashMap<i64, String>,
     drafts: HashMap<i64, String>,
@@ -592,6 +653,9 @@ pub fn setup(
         avatars: ImageCache::new(AVATAR_BUDGET),
         avatar_requested: HashSet::new(),
         avatar_loader: crate::loader::AvatarLoader::new(link.sink.clone()),
+        sink: link.sink.clone(),
+        sent_sticker_px: 0,
+        bg_timer: slint::Timer::default(),
         typing: HashMap::new(),
         statuses: HashMap::new(),
         drafts: HashMap::new(),
@@ -646,6 +710,7 @@ pub fn setup(
     }
     // События, пришедшие от воркера до создания интерфейса, ждут в канале.
     let _ = slint::invoke_from_event_loop(drain_events);
+    with_ui(|u| u.schedule_background());
     Ok(())
 }
 
@@ -654,6 +719,7 @@ pub fn setup(
 fn run_bench() {
     use crate::{demo, perf};
     let step = Rc::new(std::cell::Cell::new(0u32));
+    let phase = Rc::new(std::cell::Cell::new((0.0f64, Instant::now())));
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -689,6 +755,52 @@ fn run_bench() {
                     u.search(if n % 2 == 0 { "сообщение".into() } else { "релиз завтра".into() });
                 });
             }
+            // Простой: большой чат без анимаций, 4,5 с — базовая нагрузка.
+            // RUSTGRAM_BENCH_TICK=1 — тикер анимаций идёт, но перерисовывать нечего.
+            61 => {
+                with_ui(|u| {
+                    u.app().set_search_open(false);
+                    u.demo_open(demo::BIG);
+                    if let Ok(size) = std::env::var("RUSTGRAM_BENCH_SIZE")
+                        && let Some((w, h)) = size.split_once('x')
+                    {
+                        let (w, h) = (w.parse().unwrap_or(1260.0), h.parse().unwrap_or(820.0));
+                        u.window.window().set_size(slint::LogicalSize::new(w, h));
+                    }
+                    if std::env::var_os("RUSTGRAM_BENCH_TICK").is_some() {
+                        u.app().set_anim_active(true);
+                    }
+                });
+                phase.set((perf::cpu_ms(), Instant::now()));
+            }
+            91 => {
+                let (cpu, t) = phase.get();
+                log::info!(
+                    target: "rustgram::perf",
+                    "idle (no animations): CPU {:.0} ms over {:.1} s ({:.1}% of one core), RSS {:.0} MB",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::rss_mb()
+                );
+                with_ui(|u| u.demo_open(demo::STICKERS));
+                phase.set((perf::cpu_ms(), Instant::now()));
+            }
+            // Чат со стикерами: кадры рендерятся один раз, дальше только проигрываются.
+            121 => {
+                let (cpu, t) = phase.get();
+                let (calls, spent) = ANIM_CALLS.with(|c| c.get());
+                log::info!(
+                    target: "rustgram::perf",
+                    "animated stickers playing: CPU {:.0} ms over {:.1} s ({:.1}% of one core), RSS {:.0} MB;                      anim-frame x{calls} = {:.1} ms",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::rss_mb(),
+                    perf::ms(spent)
+                );
+            }
+            61..=121 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -829,6 +941,21 @@ fn register_callbacks(app: &App<'_>) {
         }
     });
     cb!(on_request_image, |u, id| u.request_image(id));
+    cb!(on_window_resized, |u| u.schedule_background());
+    // Кадр анимации: вызывается Slint во время отрисовки, состояние Ui не трогает.
+    app.on_anim_frame(|id, frame| {
+        let t = crate::perf::enabled().then(Instant::now);
+        let img = ANIMS
+            .with(|a| a.borrow().map.get(&id).and_then(|f| f.image(frame.max(0) as usize)))
+            .unwrap_or_default();
+        if let Some(t) = t {
+            ANIM_CALLS.with(|c| {
+                let (n, d) = c.get();
+                c.set((n + 1, d + t.elapsed()));
+            });
+        }
+        img
+    });
     cb!(on_request_avatar, |u, id| {
         if let Ok(id) = id.parse() {
             u.request_avatar(id)
@@ -881,7 +1008,8 @@ fn register_callbacks(app: &App<'_>) {
     });
     cb!(on_window_minimized, |u, m| {
         u.minimized = m;
-        u.tg.send(Cmd::SetActive(u.visible && !m))
+        u.tg.send(Cmd::SetActive(u.visible && !m));
+        u.update_anim_active();
     });
 }
 
@@ -924,6 +1052,7 @@ impl Ui {
             "deleted" => self.show_deleted_log(),
             "readall" => self.app().set_confirm_read_all(true),
             "picker" => self.toggle_picker(),
+            "stickers" => self.demo_open(demo::STICKERS),
             "profile" => self.open_profile(),
             "search" => {
                 self.app().set_search_open(true);
@@ -1056,11 +1185,13 @@ impl Ui {
         self.visible = true;
         self.minimized = false;
         self.tg.send(Cmd::SetActive(true));
+        self.update_anim_active();
     }
 
     fn hide_to_tray(&mut self) {
         self.visible = false;
         self.tg.send(Cmd::SetActive(false));
+        self.update_anim_active();
     }
 
     fn tick(&mut self) {
@@ -1208,6 +1339,18 @@ impl Ui {
                 if self.open == Some(chat) {
                     self.refresh_header();
                 }
+            }
+            Event::Background(buf) => {
+                let app = self.app();
+                app.set_background(Image::from_rgba8(buf));
+                app.set_has_background(true);
+            }
+            Event::Anim { chat, id, frames } => {
+                anims_insert(chat, id, frames);
+                if self.open == Some(chat) {
+                    self.refresh_row(id);
+                }
+                self.update_anim_active();
             }
             Event::AvatarMissing { chat, photo_id } => {
                 if !self.demo {
@@ -1527,6 +1670,8 @@ impl Ui {
         // видимые картинки запросятся заново (из кэша на диске — мгновенно).
         self.image_requested.clear();
         self.thumbs.borrow_mut().clear();
+        anims_reset(0);
+        self.update_anim_active();
         self.reply_to = None;
         self.editing = None;
         let app = self.app();
@@ -1546,6 +1691,8 @@ impl Ui {
         }
         self.close_chat();
         self.open = Some(id);
+        anims_reset(id);
+        self.update_anim_active();
         self.detached = at.is_some();
         self.older_pending = false;
         self.refresh_sync_status();
@@ -1637,6 +1784,7 @@ impl Ui {
         let key = (m.chat_id, m.id);
         let image = self.images.get(&key);
         let has_image = m.media_kind.is_inline_image();
+        let anim = if m.media_kind == MediaKind::AnimatedSticker { anim_info(m.id) } else { None };
         let thumb = if has_image && image.is_none() && !m.thumb.is_empty() {
             self.thumb_image(m)
         } else {
@@ -1657,7 +1805,7 @@ impl Ui {
             MediaKind::Voice => ("Голосовое сообщение".to_string(), format!("{} · {size}", m.media_desc.trim_start_matches("Голосовое "))),
             MediaKind::Gif => ("GIF".into(), size),
             MediaKind::Photo => ("Фото".into(), size),
-            MediaKind::AnimatedSticker => (m.media_desc.clone(), String::new()),
+            MediaKind::AnimatedSticker | MediaKind::VideoSticker => (m.media_desc.clone(), String::new()),
             _ => (m.media_desc.clone(), size),
         };
         let read = m.out && chat.is_some_and(|c| c.read_outbox >= m.id);
@@ -1684,7 +1832,10 @@ impl Ui {
             media_title: ss(title),
             media_sub: ss(sub),
             has_image,
-            image_loaded: image.is_some(),
+            image_loaded: image.is_some() || anim.is_some(),
+            anim: anim.is_some(),
+            anim_frames: anim.map(|a| a.0).unwrap_or(1),
+            anim_ms: anim.map(|a| a.1).unwrap_or(33),
             has_thumb: thumb.is_some(),
             thumb: thumb.unwrap_or_default(),
             image: image.clone().unwrap_or_default(),
@@ -1767,16 +1918,68 @@ impl Ui {
         self.avatar_loader.load(chat, photo_id);
     }
 
+    /// Перерисовать фон под размер окна — через 150 мс после последнего изменения
+    /// размера, в фоновом потоке.
+    fn schedule_background(&self) {
+        let sink = self.sink.clone();
+        let weak = self.window.as_weak();
+        self.bg_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(150), move || {
+            let Some(w) = weak.upgrade() else { return };
+            let size = w.window().size();
+            let scale = w.window().scale_factor();
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let _span = crate::perf::Span::new("background.render", (size.width * size.height) as usize);
+                sink.send(Event::Background(crate::background::render(size.width, size.height, scale)));
+            });
+        });
+    }
+
+    /// Тикер анимаций идёт, только если в открытом чате есть анимации и окно видно.
+    fn update_anim_active(&self) {
+        let any = ANIMS.with(|a| !a.borrow().map.is_empty());
+        let on = any && self.visible && !self.minimized;
+        if self.app().get_anim_active() != on {
+            self.app().set_anim_active(on);
+        }
+    }
+
     /// Строка с картинкой появилась на экране (вызывается из Slint).
     fn request_image(&mut self, id: i32) {
-        if !self.settings.auto_photos || self.demo {
-            return;
-        }
         let Some(chat) = self.open else { return };
         let key = (chat, id);
-        if self.images.contains(&key) || !self.image_requested.insert(key) {
+        if self.images.contains(&key) || anim_info(id).is_some() || self.image_requested.contains(&key) {
             return;
         }
+        let Some(kind) = self.find(id).map(|m| m.media_kind) else { return };
+        let px = (STICKER * self.window.window().scale_factor()).round() as u32;
+        if self.demo {
+            // В демо нет сети: анимированные стикеры лежат в кэше заранее.
+            if kind == MediaKind::AnimatedSticker {
+                self.image_requested.insert(key);
+                let sink = self.sink.clone();
+                std::thread::spawn(move || {
+                    let path = tg::media_cache_path(chat, id, kind);
+                    let frames = std::fs::read(path).ok().and_then(|b| crate::anim::render_tgs(&b, px));
+                    if let Some(frames) = frames {
+                        sink.send(Event::Anim { chat, id, frames: Arc::new(frames) });
+                    }
+                });
+            }
+            return;
+        }
+        // Стикеры маленькие — грузим их всегда; фото — по настройке.
+        if !self.settings.auto_photos && !kind.is_sticker() {
+            return;
+        }
+        if px != self.sent_sticker_px {
+            self.sent_sticker_px = px;
+            self.tg.send(Cmd::SetStickerSize(px));
+        }
+        self.image_requested.insert(key);
         self.tg.send(Cmd::LoadImage { chat, id });
     }
 
@@ -2163,6 +2366,10 @@ impl Ui {
     fn open_file(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
         let Some(m) = self.find(id).cloned() else { return };
+        // Анимированный стикер играет в ленте; внешней программы для TGS нет.
+        if m.media_kind == MediaKind::AnimatedSticker {
+            return;
+        }
         // Фото открываем во встроенном просмотрщике.
         let cached_photo = config::media_dir().join(format!("{chat}_{id}.jpg"));
         if m.media_kind == MediaKind::Photo && cached_photo.exists() {

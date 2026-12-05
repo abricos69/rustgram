@@ -96,6 +96,10 @@ export struct MessageItem {
     // Размытое превью из самого сообщения, пока фото не скачано.
     has-thumb: bool,
     thumb: image,
+    // Анимированный стикер: число кадров и длительность кадра (мс).
+    anim: bool,
+    anim-frames: int,
+    anim-ms: int,
     img-w: length,
     img-h: length,
     downloading: bool,
@@ -305,6 +309,12 @@ export global App {
     callback request-image(int);
     // Строка чата появилась на экране — загрузить аватарку (из кэша или с сервера).
     callback request-avatar(string);
+    // Кадр анимированного стикера (номер берётся по модулю числа кадров).
+    pure callback anim-frame(int, int) -> image;
+    // Общий тикер анимаций (30 к/с); идёт, только пока в открытом чате есть
+    // анимации и окно на экране.
+    in-out property <int> anim-tick;
+    in property <bool> anim-active;
     callback show-versions(int);
     callback goto-message(int);
 
@@ -324,4 +334,8 @@ export global App {
 
     // ── окно
     callback window-minimized(bool);
+    // Фон окна, отрисованный заранее под его размер (см. background.rs).
+    in property <image> background;
+    in property <bool> has-background;
+    callback window-resized();
 }

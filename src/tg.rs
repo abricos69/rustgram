@@ -60,6 +60,8 @@ pub enum Cmd {
     LoadImage { chat: i64, id: i32 },
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
+    /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
+    SetStickerSize(u32),
     Typing(i64),
     SearchServer { chat: i64, query: String },
     SettingsChanged(Settings),
@@ -119,6 +121,10 @@ pub enum Event {
     Avatar { chat: i64, buf: SharedPixelBuffer<Rgba8Pixel> },
     /// Аватарки нет в кэше — нужно скачать.
     AvatarMissing { chat: i64, photo_id: i64 },
+    /// Фон окна отрисован под текущий размер.
+    Background(SharedPixelBuffer<Rgba8Pixel>),
+    /// Кадры анимированного стикера готовы.
+    Anim { chat: i64, id: i32, frames: Arc<crate::anim::Frames> },
     DownloadDone { chat: i64, id: i32, path: String, open: bool },
     DownloadFailed { chat: i64, id: i32 },
     ReadAllProgress { done: usize, total: usize },
@@ -259,6 +265,8 @@ struct Shared {
     typing_sent: Mutex<HashMap<i64, Instant>>,
     images: Semaphore,
     avatars: Semaphore,
+    /// Размер стикеров в физических пикселях.
+    sticker_px: std::sync::atomic::AtomicU32,
     /// Очередь картинок для ленты: обслуживается с конца (LIFO), чтобы первым
     /// грузилось то, что пользователь видит сейчас, а не то, что уже пролистал.
     image_queue: Mutex<Vec<(i64, i32)>>,
@@ -455,6 +463,7 @@ async fn worker_main(
         typing_sent: Mutex::new(HashMap::new()),
         images: Semaphore::new(4),
         avatars: Semaphore::new(4),
+        sticker_px: std::sync::atomic::AtomicU32::new(192),
         image_queue: Mutex::new(Vec::new()),
         syncing: Mutex::new(HashSet::new()),
         picker_docs: Mutex::new(Vec::new()),
@@ -864,6 +873,7 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::ReadAll => read_all(&ctx).await,
         Cmd::Download { chat, id, open } => download(&ctx, chat, id, open).await,
         Cmd::LoadAvatar { chat, photo_id } => load_avatar(&ctx, chat, photo_id).await,
+        Cmd::SetStickerSize(px) => ctx.sh.sticker_px.store(px, Ordering::Relaxed),
         Cmd::LoadImage { chat, id } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
                 q.push((chat, id));
@@ -1210,10 +1220,14 @@ fn classify_media(m: &Message) -> (MediaKind, String, i32, i32, i64) {
         }
         Media::Sticker(s) => {
             let mime = s.document.mime_type().unwrap_or_default();
-            let animated = s.is_animated() || mime != "image/webp";
+            let kind = match mime {
+                "application/x-tgsticker" => MediaKind::AnimatedSticker,
+                "image/webp" if !s.is_animated() => MediaKind::Sticker,
+                _ => MediaKind::VideoSticker,
+            };
             let (w, h) = s.document.resolution().unwrap_or((512, 512));
             (
-                if animated { MediaKind::AnimatedSticker } else { MediaKind::Sticker },
+                kind,
                 s.emoji().to_string(),
                 w,
                 h,
@@ -1403,7 +1417,9 @@ pub fn preview_text(m: &MsgRow, kind: ChatKind) -> String {
             MediaKind::Voice => "🎤 Голосовое сообщение".into(),
             MediaKind::Audio => format!("🎵 {}", m.media_desc),
             MediaKind::Document => format!("📄 {}", m.media_desc),
-            MediaKind::Sticker | MediaKind::AnimatedSticker => format!("{} Стикер", m.media_desc),
+            MediaKind::Sticker | MediaKind::AnimatedSticker | MediaKind::VideoSticker => {
+                format!("{} Стикер", m.media_desc)
+            }
             MediaKind::Other => m.media_desc.clone(),
             MediaKind::Call => format!("📞 {}", m.media_desc),
             MediaKind::None => String::new(),
@@ -2089,6 +2105,16 @@ async fn set_muted(ctx: &Ctx, chat: i64, muted: bool) {
 
 // ═══════════════════════════ медиа ═══════════════════════════
 
+/// Файл картинки ленты в кэше: фото — JPEG, стикер — WebP, анимированный стикер — TGS.
+pub fn media_cache_path(chat: i64, id: i32, kind: MediaKind) -> PathBuf {
+    let ext = match kind {
+        MediaKind::Sticker => "webp",
+        MediaKind::AnimatedSticker => "tgs",
+        _ => "jpg",
+    };
+    config::media_dir().join(format!("{chat}_{id}.{ext}"))
+}
+
 pub fn avatar_path(chat: i64, photo_id: i64) -> PathBuf {
     config::avatar_dir().join(format!("{chat}_{photo_id}.jpg"))
 }
@@ -2259,8 +2285,7 @@ async fn load_next_image(ctx: &Ctx) {
 
 async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     let Some(row) = ctx.store.get_message(chat, id) else { return };
-    let ext = if row.media_kind == MediaKind::Sticker { "webp" } else { "jpg" };
-    let cache = config::media_dir().join(format!("{chat}_{id}.{ext}"));
+    let cache = media_cache_path(chat, id, row.media_kind);
     if !cache.exists() {
         let tmp = cache.with_extension("part");
         // 1. По адресу, сохранённому вместе с сообщением, — без лишнего запроса.
@@ -2290,6 +2315,18 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
             }
         }
         let _ = std::fs::rename(&tmp, &cache);
+    }
+    if row.media_kind == MediaKind::AnimatedSticker {
+        let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
+        let frames = tokio::task::spawn_blocking(move || {
+            crate::anim::render_tgs(&std::fs::read(&cache).ok()?, px)
+        })
+        .await;
+        match frames {
+            Ok(Some(frames)) => ctx.sink.send(Event::Anim { chat, id, frames: Arc::new(frames) }),
+            _ => log::warn!("sticker {chat}/{id}: TGS не отрисовался"),
+        }
+        return;
     }
     let max = if row.media_kind == MediaKind::Sticker { 192 } else { 640 };
     let path = cache.clone();

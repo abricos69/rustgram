@@ -60,6 +60,12 @@ export component AppWindow inherits Window {
 
     changed minimized => { App.window-minimized(self.minimized); }
 
+    Timer {
+        interval: 33ms;
+        running: App.anim-active;
+        triggered => { App.anim-tick += 1; }
+    }
+
     property <int> toast-serial: App.toast-serial;
     property <bool> toast-visible;
     changed toast-serial => {
@@ -76,22 +82,33 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ── Фон: минималистичные точки + мягкая цветная подсветка.
-    Image {
+    // ── Фон: минималистичные точки + мягкая цветная подсветка. Обычно это одна
+    // готовая картинка под размер окна (её рисует Rust в фоне): так перерисовка
+    // под стикерами и при прокрутке — простое копирование пикселей, а не расчёт
+    // градиентов. Пока картинки нет — те же слои, рассчитываемые Slint.
+    changed width => { App.window-resized(); }
+    changed height => { App.window-resized(); }
+    if App.has-background: Image {
+        width: parent.width;
+        height: parent.height;
+        source: App.background;
+        image-fit: fill;
+    }
+    if !App.has-background: Image {
         width: parent.width;
         height: parent.height;
         source: @image-url("icons/dots.svg");
         horizontal-tiling: repeat;
         vertical-tiling: repeat;
     }
-    Rectangle {
+    if !App.has-background: Rectangle {
         x: parent.width - 520px;
         y: -420px;
         width: 1000px;
         height: 1000px;
         background: @radial-gradient(circle, #8774e133 0%, #8774e100 70%);
     }
-    Rectangle {
+    if !App.has-background: Rectangle {
         x: -420px;
         y: parent.height - 560px;
         width: 960px;
