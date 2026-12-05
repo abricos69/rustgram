@@ -69,6 +69,108 @@ component MediaRow inherits Rectangle {
     }
 }
 
+/// Голосовое: кнопка, волна (клик по ней — перемотка), время и скорость.
+component VoiceRow inherits Rectangle {
+    in property <MessageItem> m;
+    private property <bool> current: App.voice-id == root.m.id;
+    private property <bool> playing: root.current && App.voice-playing;
+    private property <float> progress: root.current ? App.voice-progress : 0;
+    private property <color> played: root.m.out ? #ffffff : Theme.accent;
+    private property <color> rest: root.m.out ? #ffffff59 : #ffffff38;
+    height: 50px;
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 46px;
+            height: 46px;
+            border-radius: 23px;
+            background: root.m.out ? #ffffff33 : Theme.accent-strong;
+            if !root.playing && !root.m.downloading: Image {
+                x: (parent.width - self.width) / 2 + 2px;
+                width: 22px;
+                colorize: white;
+                source: @image-url("icons/tg/play_filled.svg");
+            }
+            if root.playing: HorizontalLayout {
+                alignment: center;
+                padding-top: 15px;
+                padding-bottom: 15px;
+                spacing: 5px;
+                Rectangle {
+                    width: 4px;
+                    border-radius: 1.5px;
+                    background: white;
+                }
+                Rectangle {
+                    width: 4px;
+                    border-radius: 1.5px;
+                    background: white;
+                }
+            }
+            if root.m.downloading: Text {
+                text: "…";
+                color: white;
+                font-size: 18px;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { App.voice-toggle(root.m.id); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 5px;
+            Rectangle {
+                height: 22px;
+                width: Math.max(root.m.wave.length * 5px - 2px, 60px);
+                HorizontalLayout {
+                    spacing: 2px;
+                    for h[i] in root.m.wave: Rectangle {
+                        width: 3px;
+                        Rectangle {
+                            y: parent.height - self.height;
+                            height: Math.max(3px, h * parent.height);
+                            border-radius: 1.5px;
+                            background: (i + 0.5) / root.m.wave.length <= root.progress ? root.played : root.rest;
+                        }
+                    }
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        App.voice-seek(root.m.id, Math.max(0, Math.min(1, self.mouse-x / self.width)));
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.current ? App.voice-time : root.m.media-sub;
+                    color: root.m.out ? Theme.text-dim-out : Theme.text-dim;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                if root.current: Rectangle {
+                    border-radius: 8px;
+                    background: root.m.out ? #ffffff33 : #ffffff1a;
+                    width: speed.preferred-width + 12px;
+                    speed := Text {
+                        text: App.voice-speed;
+                        color: Theme.text;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { App.voice-speed-next(); }
+                    }
+                }
+                Rectangle { }
+            }
+        }
+    }
+}
+
 /// Слово или эмодзи-картинка внутри текста сообщения.
 component SegView inherits HorizontalLayout {
     in property <Seg> seg;
@@ -579,7 +681,11 @@ component Bubble inherits VerticalLayout {
                         horizontal-alignment: center;
                     }
 
-                    if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10 && root.m.media-kind != 11: MediaRow {
+                    if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 5 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10 && root.m.media-kind != 11: MediaRow {
+                        m: root.m;
+                    }
+
+                    if root.m.media-kind == 5: VoiceRow {
                         m: root.m;
                     }
 

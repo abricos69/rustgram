@@ -62,6 +62,10 @@ pub enum Cmd {
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
     SetStickerSize(u32),
+    /// Скачать голосовое в кэш медиа (ответ — `Event::VoiceFile`).
+    LoadVoice { chat: i64, id: i32 },
+    /// Голосовое прослушано (в режиме призрака не отправляется).
+    MarkListened { chat: i64, id: i32 },
     Typing(i64),
     SearchServer { chat: i64, query: String },
     SettingsChanged(Settings),
@@ -125,6 +129,10 @@ pub enum Event {
     Background(SharedPixelBuffer<Rgba8Pixel>),
     /// Кадры анимированного стикера готовы.
     Anim { chat: i64, id: i32, frames: Arc<crate::anim::Frames> },
+    /// Состояние плеера голосовых (шлёт поток `audio`).
+    Voice { chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool },
+    /// Файл голосового скачан (`None` — не удалось).
+    VoiceFile { chat: i64, id: i32, path: Option<PathBuf> },
     DownloadDone { chat: i64, id: i32, path: String, open: bool },
     DownloadFailed { chat: i64, id: i32 },
     ReadAllProgress { done: usize, total: usize },
@@ -874,6 +882,8 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::Download { chat, id, open } => download(&ctx, chat, id, open).await,
         Cmd::LoadAvatar { chat, photo_id } => load_avatar(&ctx, chat, photo_id).await,
         Cmd::SetStickerSize(px) => ctx.sh.sticker_px.store(px, Ordering::Relaxed),
+        Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
+        Cmd::MarkListened { chat, id } => mark_listened(&ctx, chat, id).await,
         Cmd::LoadImage { chat, id } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
                 q.push((chat, id));
@@ -1185,6 +1195,20 @@ pub fn format_size(bytes: i64) -> String {
     human_size(bytes)
 }
 
+/// Волна голосового из `DocumentAttributeAudio` (5-битные значения, упакованные).
+fn voice_waveform(d: &grammers_client::media::Document) -> Vec<u8> {
+    if let Some(tl::enums::Document::Document(doc)) = &d.raw.document {
+        for a in &doc.attributes {
+            if let tl::enums::DocumentAttribute::Audio(a) = a
+                && a.voice
+            {
+                return a.waveform.clone().unwrap_or_default();
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn doc_attrs(d: &grammers_client::media::Document) -> (bool, bool) {
     // (голосовое, видеосообщение-кружок)
     let mut voice = false;
@@ -1242,7 +1266,8 @@ fn classify_media(m: &Message) -> (MediaKind, String, i32, i32, i64) {
             let name = d.name().filter(|n| !n.is_empty()).map(str::to_string);
             if voice {
                 let dur = d.duration().unwrap_or(0.0) as i64;
-                (MediaKind::Voice, format!("Голосовое {}:{:02}", dur / 60, dur % 60), 0, 0, size)
+                // media_w — длительность в секундах (для плеера в ленте).
+                (MediaKind::Voice, format!("Голосовое {}:{:02}", dur / 60, dur % 60), dur as i32, 0, size)
             } else if mime.starts_with("video/") {
                 if d.is_animated() {
                     (MediaKind::Gif, name.unwrap_or_else(|| "GIF".into()), w, h, size)
@@ -1368,7 +1393,8 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         } else {
             classify_media(m)
         };
-    let (thumb, media_loc) = if media_kind.is_inline_image() {
+    // Картинки: stripped-превью и адрес файла; голосовые: волна и адрес файла.
+    let (thumb, media_loc) = if media_kind.is_inline_image() || media_kind == MediaKind::Voice {
         m.media().map(|md| media_thumb_loc(&md)).unwrap_or_default()
     } else {
         Default::default()
@@ -2105,11 +2131,13 @@ async fn set_muted(ctx: &Ctx, chat: i64, muted: bool) {
 
 // ═══════════════════════════ медиа ═══════════════════════════
 
-/// Файл картинки ленты в кэше: фото — JPEG, стикер — WebP, анимированный стикер — TGS.
+/// Файл медиа ленты в кэше: фото — JPEG, стикер — WebP, анимированный стикер — TGS,
+/// голосовое — OGG.
 pub fn media_cache_path(chat: i64, id: i32, kind: MediaKind) -> PathBuf {
     let ext = match kind {
         MediaKind::Sticker => "webp",
         MediaKind::AnimatedSticker => "tgs",
+        MediaKind::Voice => "ogg",
         _ => "jpg",
     };
     config::media_dir().join(format!("{chat}_{id}.{ext}"))
@@ -2210,7 +2238,7 @@ fn pick_photo_size(thumbs: &[PhotoSize]) -> Option<&PhotoSize> {
         .or_else(|| thumbs.iter().filter(ok).max_by_key(|t| t.size()))
 }
 
-/// Stripped-превью и адрес файла картинки для ленты (фото, статичный стикер).
+/// Stripped-превью (у голосовых — волна) и адрес файла для ленты.
 fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
     match media {
         Media::Photo(p) => {
@@ -2229,6 +2257,7 @@ fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
             Vec::new(),
             pack_loc(s.document.dc_id(), s.document.to_raw_input_location()),
         ),
+        Media::Document(d) => (voice_waveform(d), pack_loc(d.dc_id(), d.to_raw_input_location())),
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -2283,39 +2312,51 @@ async fn load_next_image(ctx: &Ctx) {
     load_image(ctx, chat, id).await;
 }
 
+/// Скачать файл сообщения в кэш медиа, если его там ещё нет. Возвращает путь.
+async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
+    let (chat, id) = (row.chat_id, row.id);
+    if row.media_kind == MediaKind::Voice && !row.media_path.is_empty() && Path::new(&row.media_path).exists() {
+        return Some(PathBuf::from(&row.media_path));
+    }
+    let cache = media_cache_path(chat, id, row.media_kind);
+    if cache.exists() {
+        return Some(cache);
+    }
+    let _span = crate::perf::Span::new("media.fetch", row.media_size as usize);
+    let tmp = cache.with_extension("part");
+    // 1. По адресу, сохранённому вместе с сообщением, — без лишнего запроса.
+    if let Some(f) = StoredFile::unpack(&row.media_loc) {
+        match ctx.client.download_media(&f, &tmp).await {
+            Ok(()) => {
+                let _ = std::fs::rename(&tmp, &cache);
+                return Some(cache);
+            }
+            Err(e) => log::info!("media {chat}/{id}: stored location failed ({e}), refetching"),
+        }
+    }
+    // 2. Адреса нет или ссылка на файл устарела — берём сообщение заново.
+    let media = match get_media(ctx, chat, id).await {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("media {chat}/{id}: {e}");
+            return None;
+        }
+    };
+    let (_, loc) = media_thumb_loc(&media);
+    let f = StoredFile::unpack(&loc)?;
+    ctx.store.set_media_loc(chat, id, &loc);
+    if let Err(e) = ctx.client.download_media(&f, &tmp).await {
+        log::warn!("download media {chat}/{id}: {e}");
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let _ = std::fs::rename(&tmp, &cache);
+    Some(cache)
+}
+
 async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     let Some(row) = ctx.store.get_message(chat, id) else { return };
-    let cache = media_cache_path(chat, id, row.media_kind);
-    if !cache.exists() {
-        let tmp = cache.with_extension("part");
-        // 1. По адресу, сохранённому вместе с сообщением, — без лишнего запроса.
-        let mut done = false;
-        if let Some(f) = StoredFile::unpack(&row.media_loc) {
-            match ctx.client.download_media(&f, &tmp).await {
-                Ok(()) => done = true,
-                Err(e) => log::info!("image {chat}/{id}: stored location failed ({e}), refetching"),
-            }
-        }
-        // 2. Адреса нет или ссылка на файл устарела — берём сообщение заново.
-        if !done {
-            let media = match get_media(ctx, chat, id).await {
-                Ok(m) => m,
-                Err(e) => {
-                    log::warn!("image {chat}/{id}: {e}");
-                    return;
-                }
-            };
-            let (_, loc) = media_thumb_loc(&media);
-            let Some(f) = StoredFile::unpack(&loc) else { return };
-            ctx.store.set_media_loc(chat, id, &loc);
-            if let Err(e) = ctx.client.download_media(&f, &tmp).await {
-                log::warn!("download image {chat}/{id}: {e}");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-        }
-        let _ = std::fs::rename(&tmp, &cache);
-    }
+    let Some(cache) = fetch_to_cache(ctx, &row).await else { return };
     if row.media_kind == MediaKind::AnimatedSticker {
         let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
         let frames = tokio::task::spawn_blocking(move || {
@@ -2333,6 +2374,38 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     if let Ok(Some(buf)) = tokio::task::spawn_blocking(move || decode_image(&path, max, false)).await {
         ctx.sink.send(Event::Image { chat, id, buf });
     }
+}
+
+async fn load_voice(ctx: &Ctx, chat: i64, id: i32) {
+    let path = match ctx.store.get_message(chat, id) {
+        Some(row) => fetch_to_cache(ctx, &row).await,
+        None => None,
+    };
+    ctx.sink.send(Event::VoiceFile { chat, id, path });
+}
+
+/// Отметить голосовое прослушанным (у отправителя пропадёт синяя точка).
+async fn mark_listened(ctx: &Ctx, chat: i64, id: i32) {
+    if ctx.settings().ghost.block_read() {
+        return;
+    }
+    let Ok(peer) = ctx.peer_ref(chat).await else { return };
+    let res = match peer.id.kind() {
+        PeerKind::Channel => ctx
+            .client
+            .invoke(&tl::functions::channels::ReadMessageContents { channel: (&peer).into(), id: vec![id] })
+            .await
+            .map(drop),
+        _ => ctx
+            .client
+            .invoke(&tl::functions::messages::ReadMessageContents { id: vec![id] })
+            .await
+            .map(drop),
+    };
+    if let Err(e) = res {
+        log::info!("read contents {chat}/{id}: {e}");
+    }
+    ctx.after_action().await;
 }
 
 fn sanitize_file_name(name: &str) -> String {

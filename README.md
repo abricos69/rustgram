@@ -34,6 +34,8 @@ and adds the privacy features power users actually want.
   (toolbar or tray menu).
 - 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel; **animated stickers play right in
   the chat** (rendered once, replayed from a compressed frame cache).
+- 🎤 **Voice messages play in the chat** — waveform, seeking, and 1.5× / 2× speed that keeps the
+  voice natural (no chipmunk effect). In ghost mode the sender doesn't see that you listened.
 - 👤 Contact profile panel, built-in photo viewer, Telegram folders and archive,
   server-side and local search (including deleted messages), reply / edit / delete / forward / copy,
   file and photo sending, downloads, Windows notifications, tray icon, drafts,
@@ -47,6 +49,7 @@ and adds the privacy features power users actually want.
 | UI | [Slint](https://slint.dev) — ahead-of-time compiled UI, virtualized lists; a fast software renderer by default (~50 MB RAM), OpenGL optional |
 | Storage | SQLite in WAL mode with a separate read connection and FTS5 full-text search |
 | Concurrency | tokio — network and disk never block the UI; updates are coalesced into batches |
+| Media | ThorVG for animated stickers; a pure-Rust audio stack for voice messages (Opus, time-stretch, WASAPI) |
 | Allocator | mimalloc |
 | Build | Rust 2024, fat LTO, single codegen unit |
 
@@ -64,8 +67,11 @@ Measured on a 100,000-message chat and 2,000 chats: window on screen in **~190 m
 rustgram.exe --bench   # builds a big demo database once, writes results to data\rustgram.log
 ```
 
+Voice messages decode at **~1000× real time** and are played straight from the Opus packets — the
+decoded audio is never kept in memory, and the audio device is only open while something is playing.
+
 Performance work is ongoing — see the [roadmap](docs/ROADMAP.md) for the speed budgets
-and what comes next (animated stickers, video, voice messages, formatting, reactions).
+and what comes next (video, video stickers, albums, formatting, reactions).
 
 ## Getting started
 
@@ -95,12 +101,12 @@ in a `data` folder next to the executable:
 | `rustgram.db` | session, chats, messages, deleted messages, edit history |
 | `settings.json` | api_id / api_hash and preferences |
 | `cache.db` | cached avatars and emoji |
-| `media\` | cached photos and stickers |
+| `media\` | cached photos, stickers and voice messages |
 | `downloads\` | downloaded files |
 | `rustgram.log` | log file |
 
 Want to look around without signing in? Run `rustgram.exe --demo` — it uses a separate
-`data\demo.db` with sample chats.
+`data\demo.db` with sample chats, animated stickers and voice messages.
 
 Closing the window minimizes Rustgram to the tray; quit from the tray menu.
 
@@ -121,8 +127,9 @@ online before the client sends the offline status.
 - A deleted message can only be shown if the client received it before deletion
   (it was running or had seen that chat earlier).
 - Secret chats and calls are not supported (grammers doesn't implement them).
-- Video, voice messages and video stickers currently open in the system player
-  (animated TGS stickers already play in the chat) — in-app playback is the next milestone.
+- Videos, GIFs and video stickers currently open in the system player (animated TGS stickers and
+  voice messages already play in the chat) — in-app video is the next milestone.
+- Voice messages stop when you switch to another chat (there is no mini player yet).
 - New accounts can only be registered in the official app.
 
 ## Building from source
@@ -155,6 +162,7 @@ src/
   config.rs   — settings and paths
   emoji.rs    — Telegram-style emoji images
   anim.rs     — animated stickers: ThorVG rendering, LZ4 frame cache
+  audio.rs    — voice messages: Ogg Opus decoding, WSOLA time-stretch, WASAPI output
   background.rs — window background pre-rendered per window size
   cache.rs    — SQLite cache for small files (emoji, avatars)
   loader.rs   — background avatar loading

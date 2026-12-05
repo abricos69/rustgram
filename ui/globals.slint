@@ -86,7 +86,8 @@ export struct MessageItem {
     reply-id: int,
     reply-name: string,
     reply-text: string,
-    // 0 нет, 1 фото, 2 видео, 3 файл, 4 стикер, 5 голосовое, 6 аудио, 7 gif, 8 прочее, 9 анимированный стикер
+    // 0 нет, 1 фото, 2 видео, 3 файл, 4 стикер, 5 голосовое, 6 аудио, 7 gif, 8 прочее,
+    // 9 анимированный стикер, 10 звонок, 11 видеостикер
     media-kind: int,
     media-title: string,
     media-sub: string,
@@ -115,6 +116,8 @@ export struct MessageItem {
     lines: [RichLine],
     // Сообщение только из 1–3 эмодзи: крупно, без «пузыря».
     jumbo: bool,
+    // Голосовое: высоты столбиков волны (0..1).
+    wave: [float],
 }
 
 export struct EmojiCell {
@@ -315,6 +318,16 @@ export global App {
     // анимации и окно на экране.
     in-out property <int> anim-tick;
     in property <bool> anim-active;
+    // ── голосовые: какое сообщение в плеере, идёт ли звук, сколько прослушано
+    in property <int> voice-id;
+    in property <bool> voice-playing;
+    in property <float> voice-progress;
+    in property <string> voice-time;
+    in property <string> voice-speed: "1x";
+    callback voice-toggle(int);
+    // Перемотка (доля 0..1); у неиграющего сообщения — начать с этого места.
+    callback voice-seek(int, float);
+    callback voice-speed-next();
     callback show-versions(int);
     callback goto-message(int);
 

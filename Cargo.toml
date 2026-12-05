@@ -38,6 +38,12 @@ fast_image_resize = { version = "6.2.0", default-features = false, features = ["
 thorvg-sys = { version = "0.4.0", default-features = false, features = ["vendored", "lottie"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# Голосовые: OGG → Opus → ускорение без смены тона → вывод WASAPI (всё на чистом Rust)
+ogg = "0.9.2"
+# opus1 побайтно совпадает с libopus и не медленнее его (opus-decoder считал FFT за O(N²): в 185 раз медленнее)
+opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
+wsola = "0.3.0"
+cpal = "0.18.2"
 
 [build-dependencies]
 slint-build = "1.19.1"

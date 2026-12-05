@@ -7,6 +7,11 @@ pub const SAVED: i64 = 777;
 pub const ALICE: i64 = 1001;
 /// Чат с анимированными стикерами.
 pub const STICKERS: i64 = 1006;
+/// Чат с голосовыми.
+pub const VOICES: i64 = 1007;
+
+/// Голосовое для демо: настоящий OGG Opus (синтезированная речь, 11 с, 25 КБ).
+const DEMO_VOICE: &[u8] = include_bytes!("../assets/demo-voice.ogg");
 
 fn chat(id: i64, name: &str, kind: ChatKind, text: &str, ago: i64, unread: i32) -> ChatRow {
     ChatRow {
@@ -57,6 +62,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     chats.push(a1);
     chats.push(a2);
     chats.push(seed_stickers(store));
+    chats.push(seed_voices(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -125,6 +131,10 @@ pub const BIG: i64 = 1_000_777;
 /// База заполняется один раз, повторные запуски только читают её.
 pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     if store.get_message(BIG, 1).is_some() {
+        // Базы из прошлых версий: дописываем чаты, которых в них ещё не было.
+        if store.get_message(VOICES, 2).is_none() {
+            store.upsert_chats(&[seed_voices(store)]);
+        }
         let chats = store.load_chats();
         seed_avatars(&chats);
         return chats;
@@ -144,6 +154,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         chats.push(c);
     }
     chats.push(seed_stickers(store));
+    chats.push(seed_voices(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -217,6 +228,43 @@ fn seed_stickers(store: &Store) -> ChatRow {
     }
     store.upsert_messages(&msgs, false);
     chat(STICKERS, "Стикеры", ChatKind::User, "✨ Стикер", 640, 0)
+}
+
+/// Чат с голосовыми: файл кладётся в кэш медиа, волна считается по звуку
+/// один раз и хранится в кэше (у настоящих сообщений её присылает Telegram).
+fn seed_voices(store: &Store) -> ChatRow {
+    use crate::audio::{Clip, waveform_from_pcm};
+    let clip = Clip::parse(DEMO_VOICE);
+    // Как у Telegram: длительность в целых секундах с округлением.
+    let secs = clip.as_ref().map(|c| (c.duration_ms() + 500) / 1000).unwrap_or(0);
+    let wave = crate::cache::get("demo:voice-wave").unwrap_or_else(|| {
+        let w = clip.as_ref().map(|c| waveform_from_pcm(&c.decode_all())).unwrap_or_default();
+        crate::cache::put("demo:voice-wave", &w);
+        w
+    });
+    let mut msgs = vec![msg(
+        VOICES,
+        1,
+        false,
+        "Голосовые",
+        1_000,
+        "Голосовые играют прямо в ленте: Opus на чистом Rust, скорость 1.5x и 2x без «мультяшного» голоса 👇",
+    )];
+    for (id, out) in [(2, false), (3, true), (4, false)] {
+        let mut m = msg(VOICES, id, out, if out { "Вы" } else { "Голосовые" }, 900 - id as i64 * 30, "");
+        m.media_kind = MediaKind::Voice;
+        m.media_desc = format!("Голосовое {}:{:02}", secs / 60, secs % 60);
+        m.media_w = secs as i32;
+        m.media_size = DEMO_VOICE.len() as i64;
+        m.thumb = wave.clone();
+        let path = crate::tg::media_cache_path(VOICES, id, MediaKind::Voice);
+        if !path.exists() {
+            let _ = std::fs::write(path, DEMO_VOICE);
+        }
+        msgs.push(m);
+    }
+    store.upsert_messages(&msgs, false);
+    chat(VOICES, "Голосовые", ChatKind::User, "🎤 Голосовое сообщение", 500, 0)
 }
 
 /// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.

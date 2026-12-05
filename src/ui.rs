@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -211,6 +211,36 @@ fn fit_size(w: i32, h: i32, kind: MediaKind) -> (f32, f32) {
     let scale = (max_w / w).min(max_h / h).min(if sticker { 1.0 } else { 2.0 });
     let (fw, fh) = (w * scale, h * scale);
     (fw.max(80.0), fh.max(60.0))
+}
+
+/// Столбиков в волне голосового (3 px + 2 px промежуток).
+const VOICE_BARS: usize = crate::audio::WAVE_BARS as usize;
+
+/// Длительность голосового, с: из сообщения, а у старых записей — из подписи «Голосовое 0:12».
+fn voice_secs(m: &MsgRow) -> u32 {
+    if m.media_w > 0 {
+        return m.media_w as u32;
+    }
+    let t = m.media_desc.rsplit(' ').next().unwrap_or("");
+    let mut it = t.split(':').map(|x| x.parse::<u32>().unwrap_or(0));
+    match (it.next(), it.next()) {
+        (Some(mm), Some(ss)) => mm * 60 + ss,
+        _ => 0,
+    }
+}
+
+fn fmt_dur(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn speed_label(t: f32) -> &'static str {
+    if t > 1.75 {
+        "2x"
+    } else if t > 1.25 {
+        "1.5x"
+    } else {
+        "1x"
+    }
 }
 
 fn media_preview(m: &MsgRow) -> String {
@@ -452,6 +482,16 @@ struct Ui {
     msg_model: Rc<FeedModel>,
     shown: Vec<i32>,
     images: ImageCache<(i64, i32)>,
+    /// Плеер голосовых (поток `audio` создаётся при первом проигрывании).
+    player: Option<crate::audio::Player>,
+    /// Голосовое в плеере (чат, сообщение) и идёт ли звук.
+    voice: Option<(i64, i32)>,
+    voice_playing: bool,
+    /// Голосовое ждёт скачивания, чтобы заиграть с доли `f32`.
+    voice_pending: Option<(i64, i32, f32)>,
+    voice_tempo: f32,
+    /// Уже отмеченные прослушанными в этом запуске.
+    listened: HashSet<(i64, i32)>,
     /// Размытые превью фото открытого чата (декодируются из байтов самого сообщения).
     thumbs: RefCell<HashMap<i32, Image>>,
     image_requested: HashSet<(i64, i32)>,
@@ -664,6 +704,12 @@ pub fn setup(
         msg_model,
         shown: Vec::new(),
         images: ImageCache::new(IMAGE_BUDGET),
+        player: None,
+        voice: None,
+        voice_playing: false,
+        voice_pending: None,
+        voice_tempo: 1.0,
+        listened: HashSet::new(),
         thumbs: RefCell::new(HashMap::new()),
         image_requested: HashSet::new(),
         downloading: HashSet::new(),
@@ -799,8 +845,31 @@ fn run_bench() {
                     perf::rss_mb(),
                     perf::ms(spent)
                 );
+                // Голосовое без звука: декодирование Opus идёт как обычно.
+                with_ui(|u| {
+                    u.demo_open(demo::VOICES);
+                    u.player().send(crate::audio::Cmd::Volume(0.0));
+                    u.voice_start(demo::VOICES, 2, 0.0);
+                });
             }
-            61..=121 => {}
+            // Замер — после открытия звукового устройства (разовые ~20 мс на потоке audio).
+            124 => phase.set((perf::cpu_ms(), Instant::now())),
+            141 | 161 => {
+                let (cpu, t) = phase.get();
+                let (tempo, at) =
+                    with_ui(|u| (u.voice_tempo, u.app().get_voice_time().to_string())).unwrap_or_default();
+                log::info!(
+                    target: "rustgram::perf",
+                    "voice playing at {tempo}x (position {at}): CPU {:.0} ms over {:.1} s ({:.1}% of one core), RSS {:.0} MB",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::rss_mb()
+                );
+                with_ui(|u| if n == 141 { u.voice_speed_next() } else { u.voice_stop() });
+                phase.set((perf::cpu_ms(), Instant::now()));
+            }
+            61..=161 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -941,6 +1010,9 @@ fn register_callbacks(app: &App<'_>) {
         }
     });
     cb!(on_request_image, |u, id| u.request_image(id));
+    cb!(on_voice_toggle, |u, id| u.voice_toggle(id));
+    cb!(on_voice_seek, |u, id, frac| u.voice_seek(id, frac));
+    cb!(on_voice_speed_next, |u| u.voice_speed_next());
     cb!(on_window_resized, |u| u.schedule_background());
     // Кадр анимации: вызывается Slint во время отрисовки, состояние Ui не трогает.
     app.on_anim_frame(|id, frame| {
@@ -1053,6 +1125,14 @@ impl Ui {
             "readall" => self.app().set_confirm_read_all(true),
             "picker" => self.toggle_picker(),
             "stickers" => self.demo_open(demo::STICKERS),
+            "voices" => self.demo_open(demo::VOICES),
+            // Голосовое играет (без звука) на 1.5x — для снимка состояния плеера.
+            "voice-playing" => {
+                self.demo_open(demo::VOICES);
+                self.player().send(crate::audio::Cmd::Volume(0.0));
+                self.voice_speed_next();
+                self.voice_start(demo::VOICES, 3, 0.3);
+            }
             "profile" => self.open_profile(),
             "search" => {
                 self.app().set_search_open(true);
@@ -1214,6 +1294,23 @@ impl Ui {
 
     fn apply(&mut self, ev: Event) {
         match ev {
+            Event::Voice { chat, id, pos_ms, dur_ms, playing, ended } => {
+                self.on_voice_state(chat, id, pos_ms, dur_ms, playing, ended)
+            }
+            Event::VoiceFile { chat, id, path } => {
+                if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
+                    self.refresh_row(id);
+                }
+                let at = self.voice_pending.filter(|p| (p.0, p.1) == (chat, id)).map(|p| p.2);
+                match (at, path) {
+                    (Some(at), Some(path)) if self.open == Some(chat) => self.voice_play(chat, id, path, at),
+                    (Some(_), None) => {
+                        self.voice_pending = None;
+                        self.apply(Event::Error("Не удалось скачать голосовое сообщение".into()));
+                    }
+                    _ => {}
+                }
+            }
             Event::Auth(state) => {
                 let app = self.app();
                 app.set_busy(false);
@@ -1672,6 +1769,7 @@ impl Ui {
         self.thumbs.borrow_mut().clear();
         anims_reset(0);
         self.update_anim_active();
+        self.voice_stop();
         self.reply_to = None;
         self.editing = None;
         let app = self.app();
@@ -1839,6 +1937,11 @@ impl Ui {
             has_thumb: thumb.is_some(),
             thumb: thumb.unwrap_or_default(),
             image: image.clone().unwrap_or_default(),
+            wave: if m.media_kind == MediaKind::Voice {
+                ModelRc::new(VecModel::from(crate::audio::waveform_bars(&m.thumb, VOICE_BARS)))
+            } else {
+                ModelRc::default()
+            },
             img_w: iw,
             img_h: ih,
             downloading: missed_call
@@ -1991,6 +2094,130 @@ impl Ui {
         let img = Image::from_rgba8(crate::thumb::decode(&m.thumb)?);
         self.thumbs.borrow_mut().insert(m.id, img.clone());
         Some(img)
+    }
+
+    // ───────────── голосовые ─────────────
+
+    fn player(&mut self) -> &crate::audio::Player {
+        let sink = self.sink.clone();
+        self.player.get_or_insert_with(|| crate::audio::Player::new(sink))
+    }
+
+    fn voice_toggle(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        if self.voice != Some((chat, id)) {
+            return self.voice_start(chat, id, 0.0);
+        }
+        self.voice_playing = !self.voice_playing;
+        self.app().set_voice_playing(self.voice_playing);
+        let cmd = if self.voice_playing { crate::audio::Cmd::Resume } else { crate::audio::Cmd::Pause };
+        self.player().send(cmd);
+    }
+
+    fn voice_seek(&mut self, id: i32, frac: f32) {
+        let Some(chat) = self.open else { return };
+        if self.voice != Some((chat, id)) {
+            return self.voice_start(chat, id, frac);
+        }
+        self.app().set_voice_progress(frac);
+        self.player().send(crate::audio::Cmd::Seek(frac));
+    }
+
+    fn voice_speed_next(&mut self) {
+        self.voice_tempo = match self.voice_tempo {
+            t if t < 1.25 => 1.5,
+            t if t < 1.75 => 2.0,
+            _ => 1.0,
+        };
+        self.app().set_voice_speed(ss(speed_label(self.voice_tempo)));
+        let t = self.voice_tempo;
+        self.player().send(crate::audio::Cmd::Tempo(t));
+    }
+
+    /// Начать голосовое: из кэша — сразу, иначе — после скачивания (файл в десятки КБ).
+    fn voice_start(&mut self, chat: i64, id: i32, at: f32) {
+        let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return };
+        let m = &self.msgs[i];
+        let cached = tg::media_cache_path(chat, id, MediaKind::Voice);
+        let path = if cached.exists() {
+            Some(cached)
+        } else if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
+            Some(PathBuf::from(&m.media_path))
+        } else {
+            None
+        };
+        match path {
+            Some(path) => self.voice_play(chat, id, path, at),
+            None => {
+                self.voice_pending = Some((chat, id, at));
+                if self.downloading.insert((chat, id)) {
+                    self.refresh_row(id);
+                    self.tg.send(Cmd::LoadVoice { chat, id });
+                }
+            }
+        }
+    }
+
+    fn voice_play(&mut self, chat: i64, id: i32, path: PathBuf, at: f32) {
+        self.voice_pending = None;
+        self.voice = Some((chat, id));
+        self.voice_playing = true;
+        let msg = self.msgs.binary_search_by_key(&id, |m| m.id).ok().map(|i| &self.msgs[i]);
+        let dur = msg.map(voice_secs).unwrap_or(0);
+        let incoming = msg.is_some_and(|m| !m.out);
+        let app = self.app();
+        app.set_voice_id(id);
+        app.set_voice_playing(true);
+        app.set_voice_progress(at);
+        app.set_voice_time(ss(format!("{} / {}", fmt_dur((dur as f32 * at) as u32), fmt_dur(dur))));
+        let tempo = self.voice_tempo;
+        self.player().send(crate::audio::Cmd::Tempo(tempo));
+        self.player().send(crate::audio::Cmd::Play { key: (chat, id), path, at });
+        // «Прослушано»: у отправителя пропадёт синяя точка. В режиме призрака воркер её не шлёт.
+        if incoming && self.listened.insert((chat, id)) && !self.demo {
+            self.tg.send(Cmd::MarkListened { chat, id });
+        }
+    }
+
+    fn voice_stop(&mut self) {
+        if self.voice.take().is_some()
+            && let Some(p) = &self.player
+        {
+            p.send(crate::audio::Cmd::Stop);
+        }
+        self.voice_pending = None;
+        self.voice_playing = false;
+        let app = self.app();
+        app.set_voice_id(0);
+        app.set_voice_playing(false);
+        app.set_voice_progress(0.0);
+    }
+
+    fn on_voice_state(&mut self, chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool) {
+        if self.voice != Some((chat, id)) {
+            return;
+        }
+        if ended {
+            self.voice = None;
+            self.voice_playing = false;
+            let app = self.app();
+            app.set_voice_id(0);
+            app.set_voice_playing(false);
+            app.set_voice_progress(0.0);
+            // Следующее голосовое ниже по ленте играет сразу, как в Telegram.
+            let next = self.msgs.iter().find(|m| m.id > id && m.media_kind == MediaKind::Voice).map(|m| m.id);
+            if let Some(next) = next
+                && self.open == Some(chat)
+            {
+                self.voice_start(chat, next, 0.0);
+            }
+            return;
+        }
+        self.voice_playing = playing;
+        let app = self.app();
+        app.set_voice_playing(playing);
+        app.set_voice_progress(if dur_ms > 0 { pos_ms as f32 / dur_ms as f32 } else { 0.0 });
+        app.set_voice_time(ss(format!("{} / {}", fmt_dur(pos_ms / 1000), fmt_dur(dur_ms / 1000))));
     }
 
     fn refresh_row(&self, id: i32) {

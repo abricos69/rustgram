@@ -14,6 +14,11 @@ static START: OnceLock<Instant> = OnceLock::new();
 pub fn init(enabled: bool) {
     let _ = START.set(Instant::now());
     ENABLED.store(enabled, Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if enabled {
+        // Частоту TSC меряем в фоне, чтобы не задерживать запуск.
+        std::thread::spawn(tsc_per_ms);
+    }
 }
 
 #[inline]
@@ -149,6 +154,10 @@ pub fn watch_frames(window: &slint::Window) {
 }
 
 /// Процессорное время процесса (user + kernel) с запуска, мс.
+///
+/// Считается по тактам (`QueryProcessCycleTime`): `GetProcessTimes` учитывает
+/// время квантами по 15,6 мс и не видит короткие пробуждения — звуковой поток,
+/// таймеры, отдельные кадры. Такты переводятся в мс по частоте TSC.
 pub fn cpu_ms() -> f64 {
     #[cfg(windows)]
     {
@@ -156,6 +165,15 @@ pub fn cpu_ms() -> f64 {
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
             fn GetProcessTimes(p: isize, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+            fn QueryProcessCycleTime(p: isize, cycles: *mut u64) -> i32;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut cycles = 0u64;
+            // SAFETY: псевдодескриптор текущего процесса, вывод — одно 64-битное число.
+            if unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) } != 0 {
+                return cycles as f64 / tsc_per_ms();
+            }
         }
         let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
         // SAFETY: FILETIME — это 64-битное число в единицах по 100 нс.
@@ -164,6 +182,19 @@ pub fn cpu_ms() -> f64 {
         }
     }
     0.0
+}
+
+/// Частота счётчика тактов (TSC), тактов в мс. Меряется один раз за 50 мс.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn tsc_per_ms() -> f64 {
+    static TSC: OnceLock<f64> = OnceLock::new();
+    *TSC.get_or_init(|| {
+        // SAFETY: rdtsc есть на всех x86_64.
+        let (t, c) = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() });
+        std::thread::sleep(Duration::from_millis(50));
+        let cycles = unsafe { std::arch::x86_64::_rdtsc() } - c;
+        cycles as f64 / (t.elapsed().as_secs_f64() * 1000.0)
+    })
 }
 
 /// Занятая процессом память (рабочий набор), МБ.

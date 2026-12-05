@@ -17,7 +17,9 @@ Effort: **S** — under an hour, **M** — a few hours, **L** — a day or more.
    libvpx: the Windows VP9 decoder is a Microsoft Store extension that may be missing and does not appear
    to decode the alpha channel.
 4. **Voice messages in pure Rust.** symphonia does not decode Opus natively (only through a libopus adapter),
-   so we use `ogg` + `opus-decoder`. Pitch-preserving 1.5×/2× playback uses `wsola`.
+   so we use `ogg` + `opus1` (bit-exact with libopus, ~1000× real time). Audio is decoded at the clip's own
+   bandwidth (16 or 24 kHz) and Windows resamples it to the device, which makes pitch-preserving 1.5×/2×
+   playback (`wsola`) 4–7× cheaper than at 48 kHz.
 5. **Animations through a frame cache.** A sticker is rendered once at display size; frames are
    LZ4-compressed on disk and replaying them is just decompression — the same approach Telegram Desktop uses.
 6. **Formatting via Slint `StyledText`** — one element per paragraph instead of one element per word.
@@ -83,14 +85,21 @@ Measured with `rustgram.exe --bench` on the big demo database (2,000 chats, a 10
 
 ## Stage 1 — live media
 
-Measured with `rustgram.exe --bench` (4 animated stickers on screen, 30 fps, software renderer):
+Measured with `rustgram.exe --bench` (software renderer). CPU time is counted in CPU cycles
+(`QueryProcessCycleTime`): the usual 15.6 ms process timer misses short wake-ups such as the audio thread,
+so it under-reported light loads.
 
 | Metric | Value |
 |---|---|
 | Render all frames of a sticker (once, in the background) | **3–13 ms** |
 | Serve one frame to the UI (LZ4 decompression) | **~0.09 ms** |
-| CPU while 4 stickers play | **+5.5% of one core** over idle (was +11% before the pre-rendered background) |
-| Memory | **+3 MB** |
+| CPU while 4 stickers play at 30 fps | **+6.5–7% of one core** over idle (was about twice that before the pre-rendered background) |
+| Memory for stickers | **+3 MB** |
+| Decode a voice message (Opus) | **~1000× real time** — 11 s of audio in 11 ms (`opus-decoder` needed 1.9 s) |
+| CPU while a voice message plays at 1× | **≈ idle** (0.9% of one core in total; the WASAPI stream itself costs ~0.13%) |
+| CPU at 1.5× / 2× (WSOLA) | **+1.6% of one core** at 24 kHz (~5.7% if it ran at 48 kHz) |
+| First play | **~21 ms** to open the audio device, on the audio thread — the UI never waits |
+| Memory while playing / binary size | **+3 MB** / **+0.5 MB** (`opus1` ~420 KB, `cpal` ~100 KB, `wsola` ~9 KB) |
 
 | Item | How | Status |
 |---|---|---|
@@ -101,7 +110,7 @@ Measured with `rustgram.exe --bench` (4 animated stickers on screen, 30 fps, sof
 | Loop setting | Like Telegram's "Loop animated stickers": play once and stop to save CPU | ⏳ optional |
 | Video stickers and video emoji (WebM VP9 with alpha) | `matroska-demuxer` 🦀 + **libvpx** ⚙️ (C, builds with gcc) decoding both the color stream and the alpha stream (BlockAdditional). Frames go into the same frame cache | ⏳ M |
 | GIFs and videos (MP4 H.264/HEVC) | **Media Foundation** ⚙️ through Microsoft's official `windows` crate: hardware decoding (DXVA), no DLLs, no binary growth. Decode straight to display size; NV12 → RGBA with `yuvutils-rs` 🦀 (SIMD). Muted autoplay in the feed. Windows N editions lack the codec — suggest the Media Feature Pack there | ⏳ L |
-| Voice messages | `ogg` 🦀 + `opus-decoder` 🦀 (passes the official Opus test vectors) → `rubato` 🦀 (resampling to the device rate) → `cpal` 🦀 (WASAPI). Pitch-preserving 1.5×/2× speed via `wsola` 🦀. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file | ⏳ M |
+| **Voice messages** | `ogg` 🦀 → **`opus1`** 🦀 → `wsola` 🦀 (pitch-preserving 1.5×/2×) → `cpal` 🦀 (WASAPI). The file (tens of KB) is split into Opus packets in memory and decoded inside the audio callback 20 ms at a time — decoded audio is never stored, seeking jumps to a packet. Each clip decodes at its own bandwidth (16/24 kHz, from the packets' TOC byte) and Windows resamples it (`AUTOCONVERTPCM`, default-quality SRC), so no `rubato`. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file; the file downloads on the first click from the stored location. The audio device is open only while playing (+5 s after a pause). The next voice message plays automatically; "listened" is sent only outside ghost mode. `opus-decoder` was rejected: it computes the CELT FFT as an O(N²) DFT and runs 185× slower | ✅ |
 | Round video messages | Same video engine; circular clipping in Slint; audio through the same `cpal` output | ⏳ M |
 | Albums | `grouped_id` is already stored. Mosaic layout following Telegram's algorithm; stripped thumbnails while photos load | ⏳ M |
 | Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video through the same engine | ⏳ M |
@@ -179,8 +188,8 @@ Measured with `rustgram.exe --bench` (4 animated stickers on screen, 30 fps, sof
 | Lottie (TGS) | ThorVG (`thorvg-sys`) | ⚙️ ✅ |
 | VP9 + alpha (video stickers) | matroska-demuxer + libvpx | 🦀 + ⚙️ |
 | H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 |
-| Opus (voice) | ogg + opus-decoder | 🦀 |
-| Audio | cpal + rubato + wsola | 🦀 |
+| Opus (voice) | ogg + opus1 | 🦀 ✅ |
+| Audio | cpal + wsola (resampling by Windows) | 🦀 ✅ |
 | SVG (wallpapers) | resvg inside Slint | 🦀 |
 | Edit diff | imara-diff | 🦀 |
 | Profiling | tracing + tracy | 🦀 |
@@ -194,7 +203,7 @@ complete replacement exists, ThorVG and libvpx go away.
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. ~~Animation engine → TGS~~ ✅ → voice → MP4 → WebM → albums → media viewer.
+2. ~~Animation engine → TGS → voice~~ ✅ → MP4 → WebM → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 
