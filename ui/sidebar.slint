@@ -1,0 +1,319 @@
+// Левая панель: поиск, папки, список чатов (плавающая скруглённая панель).
+
+import { ListView } from "std-widgets.slint";
+import { Theme, App, ChatItem, FolderItem } from "globals.slint";
+import { IconButton, Avatar, Badge } from "widgets.slint";
+import { SettingsView } from "panels.slint";
+
+export component ChatRow inherits Rectangle {
+    in property <ChatItem> chat;
+    in property <bool> selected;
+    in property <bool> compact;
+    callback clicked();
+    height: root.compact ? 56px : 72px;
+
+    private property <color> sub-color: root.selected ? #ffffffd9 : Theme.text-dim;
+
+    ContextMenuArea {
+        Menu {
+            MenuItem {
+                title: "Открыть";
+                activated => { root.clicked(); }
+            }
+            if root.chat.kind != 5: MenuItem {
+                title: "Отметить прочитанным";
+                activated => { App.chat-mark-read(root.chat.id); }
+            }
+        }
+
+        // Строка — «капсула» с отступами внутри панели.
+        Rectangle {
+            x: 8px;
+            y: 2px;
+            width: parent.width - 16px;
+            height: parent.height - 4px;
+            border-radius: 12px;
+            background: root.selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+            animate background { duration: 120ms; }
+
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 10px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Avatar {
+                        size: root.compact ? 40px : 54px;
+                        initials: root.chat.initials;
+                        tone: root.chat.color;
+                        photo: root.chat.avatar;
+                        has-photo: root.chat.has-avatar;
+                        saved: root.chat.kind == 4;
+                        archive: root.chat.kind == 5;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: root.chat.name;
+                            color: Theme.text;
+                            font-size: 15.5px;
+                            font-weight: 600;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if root.chat.muted && root.chat.kind != 5: Image {
+                            source: @image-url("icons/tg/muted.svg");
+                            width: 15px;
+                            colorize: root.sub-color;
+                        }
+                        if root.chat.out-state > 0 && !root.compact: Image {
+                            source: root.chat.out-state == 2 ? @image-url("icons/tg/2checks.svg") : @image-url("icons/tg/1check.svg");
+                            width: root.chat.out-state == 2 ? 17px : 13px;
+                            colorize: root.selected ? #ffffff : Theme.accent;
+                        }
+                        if !root.compact: Text {
+                            text: root.chat.time;
+                            color: root.sub-color;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if !root.compact: HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.chat.typing != "" ? root.chat.typing : root.chat.preview;
+                            color: root.chat.typing != "" && !root.selected ? Theme.accent : root.sub-color;
+                            font-size: 14px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if root.chat.mentions > 0: Badge {
+                            text: "@";
+                            tone: root.selected ? #ffffff : Theme.badge;
+                            text-color: root.selected ? Theme.selected : #ffffff;
+                        }
+                        if root.chat.unread > 0 || root.chat.unread-mark: Badge {
+                            text: root.chat.unread > 0 ? (root.chat.unread > 9999 ? "9999+" : "\{root.chat.unread}") : "";
+                            tone: root.selected ? #ffffff : root.chat.muted ? Theme.badge-muted : Theme.badge;
+                            text-color: root.selected ? Theme.selected : #ffffff;
+                        }
+                        if root.chat.pinned && root.chat.unread == 0 && !root.chat.unread-mark: Image {
+                            source: @image-url("icons/tg/chatspinned.svg");
+                            width: 16px;
+                            colorize: root.sub-color;
+                        }
+                    }
+                }
+            }
+
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+component FolderTab inherits Rectangle {
+    in property <FolderItem> folder;
+    in property <bool> active;
+    callback clicked();
+    height: 34px;
+    width: layout.preferred-width;
+    border-radius: 17px;
+    background: root.active ? Theme.selected.with-alpha(0.22) : ta.has-hover ? #ffffff0d : transparent;
+    animate background { duration: 120ms; }
+    layout := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        Text {
+            text: root.folder.title;
+            color: root.active ? Theme.accent : Theme.text-dim;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        if root.folder.unread > 0: VerticalLayout {
+            alignment: center;
+            Badge {
+                text: "\{root.folder.unread}";
+                tone: root.active ? Theme.badge : Theme.badge-muted;
+                height: 18px;
+                min-width: 18px;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    background: Theme.sidebar.with-alpha(0.96);
+    border-radius: Theme.panel-radius;
+    clip: true;
+
+    if App.settings-open: SettingsView { }
+
+    if !App.settings-open: VerticalLayout {
+        // ── верхняя панель
+        HorizontalLayout {
+            padding: 10px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            IconButton {
+                icon: @image-url("icons/tg/menu.svg");
+                icon-size: 24px;
+                width: 42px;
+                height: 42px;
+                clicked => { App.settings-open = true; }
+            }
+            search := Rectangle {
+                height: 42px;
+                horizontal-stretch: 1;
+                border-radius: 21px;
+                background: Theme.surface-2;
+                border-width: search-input.has-focus ? 2px : 0px;
+                border-color: Theme.accent-strong;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    Image {
+                        source: @image-url("icons/tg/search.svg");
+                        width: 20px;
+                        colorize: search-input.has-focus ? Theme.accent : Theme.text-dim;
+                    }
+                    search-input := TextInput {
+                        text <=> App.chat-filter;
+                        color: Theme.text;
+                        font-size: 15px;
+                        vertical-alignment: center;
+                        single-line: true;
+                        selection-background-color: Theme.accent-strong;
+                        edited => { App.filter-chats(self.text); }
+                        key-pressed(e) => {
+                            if e.text == Key.Escape {
+                                self.text = "";
+                                App.filter-chats("");
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                }
+                if App.chat-filter == "": Text {
+                    x: 44px;
+                    text: "Поиск";
+                    color: Theme.text-dim;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                    height: parent.height;
+                }
+            }
+            IconButton {
+                icon: @image-url("icons/ghost.svg");
+                width: 42px;
+                height: 42px;
+                tint: App.ghost ? Theme.ghost : Theme.text-dim;
+                hover-tint: App.ghost ? Theme.ghost.brighter(20%) : Theme.text;
+                clicked => { App.toggle-ghost(); }
+            }
+            IconButton {
+                icon: @image-url("icons/tg/readchats.svg");
+                width: 42px;
+                height: 42px;
+                clicked => { App.confirm-read-all = true; }
+            }
+        }
+
+        if App.ghost: HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 6px;
+            Rectangle {
+                height: 28px;
+                border-radius: 14px;
+                background: Theme.ghost.with-alpha(0.12);
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    Image {
+                        source: @image-url("icons/ghost.svg");
+                        width: 14px;
+                        colorize: Theme.ghost;
+                    }
+                    Text {
+                        text: "Режим призрака включён";
+                        color: Theme.ghost;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if App.read-all-progress != "" || App.connection != "": HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 6px;
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: #ffffff0a;
+                Text {
+                    text: App.read-all-progress != "" ? App.read-all-progress : App.connection;
+                    color: App.read-all-progress != "" ? Theme.accent : Theme.text-dim;
+                    font-size: 12px;
+                }
+            }
+        }
+
+        // ── папки
+        if App.folders.length > 1: Rectangle {
+            height: 44px;
+            Flickable {
+                content-width: tabs.preferred-width;
+                interactive: true;
+                tabs := HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 2px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+                    for f in App.folders: FolderTab {
+                        folder: f;
+                        active: App.current-folder == f.id;
+                        clicked => { App.select-folder(f.id); }
+                    }
+                }
+            }
+        }
+
+        // ── чаты
+        if App.chats.length == 0: VerticalLayout {
+            alignment: center;
+            Text {
+                text: App.chat-filter != "" ? "Ничего не найдено" : "Здесь пока пусто";
+                color: Theme.text-dim;
+                horizontal-alignment: center;
+            }
+        }
+        list := ListView {
+            vertical-stretch: 1;
+            visible: App.chats.length > 0;
+            for chat in App.chats: ChatRow {
+                chat: chat;
+                selected: chat.id == App.open-id;
+                clicked => { App.open-chat(chat.id); }
+            }
+        }
+    }
+}

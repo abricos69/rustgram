@@ -1,0 +1,2219 @@
+//! Связка Slint-интерфейса с Telegram-воркером: модели, обработчики,
+//! применение событий. Всё здесь выполняется в потоке интерфейса.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+
+use crate::config::{self, Settings};
+use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
+use crate::tg::{self, AuthState, Cmd, Event, EventSink, Folder, HistoryMode, TgHandle};
+use crate::emoji::{self, EmojiLoader};
+use crate::{
+    App, AppWindow, ChatItem, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
+    RichLine, SearchItem, Seg, Tray, VersionItem,
+};
+
+// ═══════════════════════════ время ═══════════════════════════
+
+const MONTHS: [&str; 12] = [
+    "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+    "октября", "ноября", "декабря",
+];
+const WEEKDAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+
+fn tz() -> &'static jiff::tz::TimeZone {
+    static TZ: OnceLock<jiff::tz::TimeZone> = OnceLock::new();
+    TZ.get_or_init(jiff::tz::TimeZone::system)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Dt {
+    y: i32,
+    m: i32,
+    d: i32,
+    hh: i32,
+    mm: i32,
+}
+
+impl Dt {
+    /// Номер дня (для сравнения дат и подсчёта разницы).
+    fn day_number(&self) -> i64 {
+        // Алгоритм days-from-civil (Howard Hinnant).
+        let y = if self.m <= 2 { self.y - 1 } else { self.y } as i64;
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let m = self.m as i64;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + self.d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    }
+    fn weekday(&self) -> usize {
+        // 1970-01-01 — четверг.
+        ((self.day_number() + 3).rem_euclid(7)) as usize
+    }
+}
+
+fn dt(ts: i64) -> Dt {
+    let z = jiff::Timestamp::from_second(ts)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(tz().clone());
+    Dt {
+        y: z.year() as i32,
+        m: z.month() as i32,
+        d: z.day() as i32,
+        hh: z.hour() as i32,
+        mm: z.minute() as i32,
+    }
+}
+
+fn now_dt() -> Dt {
+    dt(crate::store::now_ts())
+}
+
+pub fn fmt_time(ts: i64) -> String {
+    let t = dt(ts);
+    format!("{:02}:{:02}", t.hh, t.mm)
+}
+
+fn fmt_day(ts: i64) -> String {
+    let t = dt(ts);
+    let now = now_dt();
+    match now.day_number() - t.day_number() {
+        0 => "Сегодня".into(),
+        1 => "Вчера".into(),
+        _ if t.y == now.y => format!("{} {}", t.d, MONTHS[(t.m - 1) as usize]),
+        _ => format!("{} {} {}", t.d, MONTHS[(t.m - 1) as usize], t.y),
+    }
+}
+
+fn fmt_chat_time(ts: i64) -> String {
+    if ts == 0 {
+        return String::new();
+    }
+    let t = dt(ts);
+    let now = now_dt();
+    match now.day_number() - t.day_number() {
+        0 => format!("{:02}:{:02}", t.hh, t.mm),
+        1..=6 => WEEKDAYS[t.weekday()].into(),
+        _ => format!("{:02}.{:02}.{:02}", t.d, t.m, t.y % 100),
+    }
+}
+
+pub fn fmt_last_seen(ts: i64) -> String {
+    let t = dt(ts);
+    let now = now_dt();
+    match now.day_number() - t.day_number() {
+        0 => format!("сегодня в {:02}:{:02}", t.hh, t.mm),
+        1 => format!("вчера в {:02}:{:02}", t.hh, t.mm),
+        _ => format!("{:02}.{:02}.{:02} в {:02}:{:02}", t.d, t.m, t.y % 100, t.hh, t.mm),
+    }
+}
+
+fn fmt_full(ts: i64) -> String {
+    let t = dt(ts);
+    format!("{:02}.{:02}.{} {:02}:{:02}", t.d, t.m, t.y, t.hh, t.mm)
+}
+
+fn fmt_short(ts: i64) -> String {
+    let t = dt(ts);
+    if now_dt().day_number() == t.day_number() {
+        format!("в {:02}:{:02}", t.hh, t.mm)
+    } else {
+        format!("{:02}.{:02} {:02}:{:02}", t.d, t.m, t.hh, t.mm)
+    }
+}
+
+// ═══════════════════════════ мелкие помощники ═══════════════════════════
+
+const PALETTE: [(u8, u8, u8); 7] = [
+    (0xe1, 0x70, 0x76),
+    (0xf2, 0x9b, 0x5a),
+    (0xa6, 0x95, 0xe7),
+    (0x7b, 0xc8, 0x62),
+    (0x5c, 0xbf, 0xc4),
+    (0x65, 0xaa, 0xdd),
+    (0xee, 0x7a, 0xae),
+];
+
+fn color_for(id: i64) -> Color {
+    let (r, g, b) = PALETTE[(id.unsigned_abs() % 7) as usize];
+    Color::from_rgb_u8(r, g, b)
+}
+
+fn name_color_for(id: i64) -> Color {
+    let (r, g, b) = PALETTE[(id.unsigned_abs() % 7) as usize];
+    // Чуть светлее для подписи в пузыре.
+    Color::from_rgb_u8(r.saturating_add(20), g.saturating_add(20), b.saturating_add(20))
+}
+
+fn initials(name: &str) -> String {
+    let mut out = String::new();
+    for w in name.split_whitespace().take(2) {
+        if let Some(c) = w.chars().find(|c| c.is_alphanumeric()) {
+            out.extend(c.to_uppercase());
+        }
+    }
+    if out.is_empty() {
+        name.chars().take(1).collect()
+    } else {
+        out
+    }
+}
+
+fn ss(s: impl AsRef<str>) -> SharedString {
+    SharedString::from(s.as_ref())
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let s = s.replace('\n', " ");
+    if s.chars().count() > max {
+        let mut t: String = s.chars().take(max).collect();
+        t.push('…');
+        t
+    } else {
+        s
+    }
+}
+
+fn open_path(path: &str) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Примерная ширина строки Roboto 15px (для ширины «пузыря» с эмодзи).
+/// Немного завышена: лишний запас лучше раннего переноса.
+fn text_width(s: &str) -> f32 {
+    s.chars()
+        .map(|c| match c {
+            ' ' => 4.0,
+            'i' | 'l' | 'j' | '.' | ',' | '!' | '|' | ':' | ';' | 'I' | 'ї' | 'і' => 4.2,
+            c if c == char::from(39) => 4.2,
+            'm' | 'w' | 'M' | 'W' | 'ш' | 'щ' | 'ж' | 'ы' | 'ю' | 'Ш' | 'Щ' | 'Ж' | 'Ю' | 'Ы' => 12.0,
+            c if c.is_ascii_digit() => 8.6,
+            c if c.is_uppercase() => 10.2,
+            c if c.is_ascii() => 7.6,
+            _ => 8.4,
+        })
+        .sum()
+}
+
+/// Размер картинки в ленте с сохранением пропорций.
+fn fit_size(w: i32, h: i32, kind: MediaKind) -> (f32, f32) {
+    let (max_w, max_h) = if kind == MediaKind::Sticker { (180.0, 180.0) } else { (360.0, 380.0) };
+    let (w, h) = if w <= 0 || h <= 0 { (max_w, max_w * 0.75) } else { (w as f32, h as f32) };
+    let scale = (max_w / w).min(max_h / h).min(if kind == MediaKind::Sticker { 1.0 } else { 2.0 });
+    let (fw, fh) = (w * scale, h * scale);
+    (fw.max(80.0), fh.max(60.0))
+}
+
+fn media_preview(m: &MsgRow) -> String {
+    if !m.text.is_empty() {
+        return one_line(&m.text, 90);
+    }
+    tg::preview_text(m, ChatKind::User)
+}
+
+// ═══════════════════════════ состояние UI ═══════════════════════════
+
+struct Ui {
+    window: AppWindow,
+    tray: Option<Tray>,
+    tg: TgHandle,
+    store: Arc<Store>,
+    settings: Settings,
+    rx: std::sync::mpsc::Receiver<Event>,
+    scheduled: Arc<AtomicBool>,
+
+    me_id: i64,
+    chats: HashMap<i64, ChatRow>,
+    folders: Vec<Folder>,
+    folder: i32,
+    filter: String,
+    chat_model: Rc<VecModel<ChatItem>>,
+    chat_order: Vec<i64>,
+    folder_model: Rc<VecModel<FolderItem>>,
+    chats_dirty: bool,
+    avatars: HashMap<i64, Image>,
+    typing: HashMap<i64, (String, Instant)>,
+    statuses: HashMap<i64, String>,
+    drafts: HashMap<i64, String>,
+
+    open: Option<i64>,
+    msgs: Vec<MsgRow>,
+    msg_model: Rc<VecModel<MessageItem>>,
+    shown: Vec<i32>,
+    images: HashMap<(i64, i32), Image>,
+    image_requested: HashSet<(i64, i32)>,
+    downloading: HashSet<(i64, i32)>,
+    highlight: Option<(i32, Instant)>,
+    /// Лента показывает не самые свежие сообщения (после перехода к сообщению).
+    detached: bool,
+    /// Запрос старых сообщений уже отправлен (защита от дублей).
+    older_pending: bool,
+    /// Демо-режим: история подгружается из локальной базы, без сети.
+    demo: bool,
+    /// Прогресс скачивания всей истории: чат → (загружено, всего).
+    sync: HashMap<i64, (usize, usize)>,
+
+    reply_to: Option<i32>,
+    editing: Option<i32>,
+    forward_ids: Vec<i32>,
+    forward_from: i64,
+    forward_model: Rc<VecModel<ChatItem>>,
+    search_model: Rc<VecModel<SearchItem>>,
+    local_search: Vec<MsgRow>,
+    last_typing: Instant,
+    last_notify: HashMap<i64, Instant>,
+
+    visible: bool,
+    minimized: bool,
+    /// Панель стикеров/GIF: строки-модели и положение каждого документа.
+    sticker_cells: Vec<Rc<VecModel<PickCell>>>,
+    gif_cells: Vec<Rc<VecModel<PickCell>>>,
+    pick_pos: HashMap<usize, (bool, usize, usize)>,
+    picker_requested: bool,
+    /// Сообщение, открытое в просмотрщике фото.
+    viewer_msg: Option<i32>,
+    /// Эмодзи-картинки в стиле Telegram.
+    emoji: EmojiLoader,
+    emoji_imgs: HashMap<(String, u32), Image>,
+    /// Какие сообщения ждут картинку эмодзи (перерисовать после загрузки).
+    emoji_wait: RefCell<HashMap<(String, u32), HashSet<(i64, i32)>>>,
+    emoji_cells: Vec<Rc<VecModel<EmojiCell>>>,
+    emoji_pos: HashMap<String, Vec<(usize, usize)>>,
+    _tick: slint::Timer,
+}
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => guard.as_mut().map(f),
+        Err(_) => {
+            log::warn!("UI state is busy (re-entrant call)");
+            None
+        }
+    })
+}
+
+/// Разобрать все накопившиеся события от воркера (вызывается в цикле событий Slint).
+fn drain_events() {
+    with_ui(|ui| {
+        ui.scheduled.store(false, Ordering::Release);
+        let mut n = 0;
+        while let Ok(ev) = ui.rx.try_recv() {
+            ui.apply(ev);
+            n += 1;
+            // Не подвешиваем интерфейс на огромных пачках — доразберём следующим проходом.
+            if n >= 2000 {
+                if !ui.scheduled.swap(true, Ordering::AcqRel) {
+                    let _ = slint::invoke_from_event_loop(drain_events);
+                }
+                break;
+            }
+        }
+        ui.flush();
+    });
+}
+
+pub fn setup(
+    window: &AppWindow,
+    store: Arc<Store>,
+    settings: Settings,
+    demo: Option<String>,
+) -> anyhow::Result<()> {
+    let app = window.global::<App>();
+
+    let chat_model = Rc::new(VecModel::<ChatItem>::default());
+    let folder_model = Rc::new(VecModel::<FolderItem>::default());
+    let msg_model = Rc::new(VecModel::<MessageItem>::default());
+    let forward_model = Rc::new(VecModel::<ChatItem>::default());
+    let search_model = Rc::new(VecModel::<SearchItem>::default());
+    app.set_chats(ModelRc::from(chat_model.clone()));
+    app.set_folders(ModelRc::from(folder_model.clone()));
+    app.set_messages(ModelRc::from(msg_model.clone()));
+    app.set_forward_chats(ModelRc::from(forward_model.clone()));
+    app.set_search_results(ModelRc::from(search_model.clone()));
+    app.set_data_path(ss(format!("Папка данных: {}", config::data_dir().display())));
+    app.set_screen(ss(if settings.has_api() { "connecting" } else { "api" }));
+
+    // Канал событий воркер → UI.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scheduled = Arc::new(AtomicBool::new(false));
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
+        let _ = slint::invoke_from_event_loop(drain_events);
+    });
+    let sink = EventSink::new(tx, scheduled.clone(), wake);
+    let tg = if demo.is_some() {
+        drop(sink);
+        TgHandle::dummy()
+    } else {
+        tg::spawn(store.clone(), settings.clone(), sink)
+    };
+
+    // Трей (если система его поддерживает).
+    let tray = match Tray::new() {
+        Ok(t) => {
+            t.set_ghost(settings.ghost.enabled);
+            t.on_show_window(|| {
+                with_ui(|u| u.show_window());
+            });
+            t.on_toggle_ghost(|| {
+                with_ui(|u| u.toggle_ghost());
+            });
+            t.on_read_all(|| {
+                with_ui(|u| u.tg.send(Cmd::ReadAll));
+            });
+            t.on_quit(|| {
+                with_ui(|u| u.tg.send(Cmd::SetActive(false)));
+                // Даём воркеру отправить «не в сети».
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = slint::quit_event_loop();
+            });
+            Some(t)
+        }
+        Err(e) => {
+            log::warn!("tray unavailable: {e}");
+            None
+        }
+    };
+    let has_tray = tray.is_some();
+
+    // Закрытие окна: прячем в трей (если он есть), иначе выходим.
+    window.window().on_close_requested(move || {
+        if has_tray {
+            with_ui(|u| u.hide_to_tray());
+            slint::CloseRequestResponse::HideWindow
+        } else {
+            with_ui(|u| u.tg.send(Cmd::SetActive(false)));
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+
+    register_callbacks(&app);
+
+    let tick = slint::Timer::default();
+    tick.start(slint::TimerMode::Repeated, Duration::from_secs(1), || {
+        with_ui(|u| u.tick());
+    });
+
+    let ui = Ui {
+        window: window.clone_strong(),
+        tray,
+        tg,
+        store,
+        settings,
+        rx,
+        scheduled,
+        me_id: 0,
+        chats: HashMap::new(),
+        folders: Vec::new(),
+        folder: 0,
+        filter: String::new(),
+        chat_model,
+        chat_order: Vec::new(),
+        folder_model,
+        chats_dirty: false,
+        avatars: HashMap::new(),
+        typing: HashMap::new(),
+        statuses: HashMap::new(),
+        drafts: HashMap::new(),
+        open: None,
+        msgs: Vec::new(),
+        msg_model,
+        shown: Vec::new(),
+        images: HashMap::new(),
+        image_requested: HashSet::new(),
+        downloading: HashSet::new(),
+        highlight: None,
+        detached: false,
+        older_pending: false,
+        demo: false,
+        sync: HashMap::new(),
+        reply_to: None,
+        editing: None,
+        forward_ids: Vec::new(),
+        forward_from: 0,
+        forward_model,
+        search_model,
+        local_search: Vec::new(),
+        last_typing: Instant::now() - Duration::from_secs(60),
+        last_notify: HashMap::new(),
+        visible: true,
+        minimized: false,
+        sticker_cells: Vec::new(),
+        gif_cells: Vec::new(),
+        pick_pos: HashMap::new(),
+        picker_requested: false,
+        viewer_msg: None,
+        emoji: EmojiLoader::new(Arc::new(|e, size, buf| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ui(|u| u.on_emoji(e, size, buf));
+            });
+        })),
+        emoji_imgs: HashMap::new(),
+        emoji_wait: RefCell::new(HashMap::new()),
+        emoji_cells: Vec::new(),
+        emoji_pos: HashMap::new(),
+        _tick: tick,
+    };
+    ui.push_settings();
+    ui.update_stats();
+    UI.with(|cell| *cell.borrow_mut() = Some(ui));
+    if let Some(panel) = demo {
+        with_ui(|u| u.start_demo(&panel));
+    }
+    Ok(())
+}
+
+pub fn shutdown() {
+    with_ui(|u| u.tg.send(Cmd::SetActive(false)));
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+fn register_callbacks(app: &App<'_>) {
+    macro_rules! cb {
+        ($on:ident, |$ui:ident $(, $arg:ident)*| $body:expr) => {
+            app.$on(move |$($arg),*| {
+                with_ui(|$ui| { $body; });
+            });
+        };
+    }
+
+    // ── вход
+    cb!(on_submit_api, |u, id, hash| u.submit_api(&id, &hash));
+    cb!(on_submit_phone, |u, phone| {
+        u.app().set_busy(true);
+        u.app().set_phone_shown(phone.clone());
+        u.tg.send(Cmd::RequestCode(phone.to_string()))
+    });
+    cb!(on_submit_code, |u, code| {
+        u.app().set_busy(true);
+        u.tg.send(Cmd::SubmitCode(code.to_string()))
+    });
+    cb!(on_submit_password, |u, pw| {
+        u.app().set_busy(true);
+        u.tg.send(Cmd::SubmitPassword(pw.to_string()))
+    });
+    cb!(on_back_to_phone, |u| u.app().set_screen(ss("phone")));
+    app.on_open_link(|url| open_path(&url));
+
+    // ── список чатов
+    cb!(on_select_folder, |u, id| {
+        u.folder = id;
+        u.app().set_current_folder(id);
+        u.chats_dirty = true;
+        u.flush()
+    });
+    cb!(on_filter_chats, |u, q| {
+        u.filter = q.to_lowercase();
+        u.chats_dirty = true;
+        u.flush()
+    });
+    cb!(on_open_chat, |u, id| {
+        if id == "archive" {
+            u.folder = 1;
+            u.app().set_current_folder(1);
+            u.chats_dirty = true;
+            u.flush();
+        } else if let Ok(id) = id.parse() {
+            u.open_chat(id, None)
+        }
+    });
+    cb!(on_chat_mark_read, |u, id| {
+        if let Ok(id) = id.parse() {
+            u.tg.send(Cmd::MarkRead(id))
+        }
+    });
+    cb!(on_read_all, |u| u.tg.send(Cmd::ReadAll));
+    cb!(on_toggle_ghost, |u| u.toggle_ghost());
+    cb!(on_settings_changed, |u| u.settings_changed());
+    cb!(on_logout, |u| u.logout());
+    cb!(on_show_deleted_log, |u| u.show_deleted_log());
+    cb!(on_clear_deleted_log, |u| {
+        u.store.clear_deleted_log();
+        u.show_deleted_log();
+        u.update_stats();
+        if let Some(chat) = u.open {
+            u.msgs.retain(|m| m.deleted_at == 0);
+            u.rebuild_messages(None);
+            let _ = chat;
+        }
+    });
+    cb!(on_refresh, |u| u.tg.send(Cmd::RefreshDialogs));
+
+    // ── лента
+    cb!(on_load_older, |u| u.load_older());
+    cb!(on_sync_history, |u| {
+        if let Some(chat) = u.open {
+            if u.sync.remove(&chat).is_none() {
+                u.sync.insert(chat, (0, 0));
+            }
+            u.refresh_sync_status();
+            u.tg.send(Cmd::SyncHistory(chat))
+        }
+    });
+    cb!(on_send, |u, text| u.send(text.to_string()));
+    cb!(on_attach, |u| u.attach());
+    cb!(on_typing, |u| u.typing());
+    cb!(on_cancel_compose, |u| u.cancel_compose());
+    cb!(on_mark_read, |u| {
+        if let Some(c) = u.open {
+            u.tg.send(Cmd::MarkRead(c))
+        }
+    });
+    cb!(on_scroll_to_latest, |u| u.scroll_to_latest());
+    cb!(on_reply, |u, id| u.start_reply(id));
+    cb!(on_edit, |u, id| u.start_edit(id));
+    cb!(on_delete, |u, id, revoke| u.delete(id, revoke));
+    cb!(on_copy_text, |u, id| u.copy_text(id));
+    cb!(on_forward, |u, id| u.start_forward(id));
+    cb!(on_forward_to, |u, id| {
+        if let Ok(to) = id.parse() {
+            u.tg.send(Cmd::Forward {
+                from: u.forward_from,
+                ids: std::mem::take(&mut u.forward_ids),
+                to,
+            })
+        }
+    });
+    cb!(on_filter_forward, |u, q| u.fill_forward(&q.to_lowercase()));
+    cb!(on_download, |u, id| u.download(id, false));
+    cb!(on_open_file, |u, id| u.open_file(id));
+    cb!(on_load_image, |u, id| {
+        if let Some(chat) = u.open {
+            u.image_requested.insert((chat, id));
+            u.tg.send(Cmd::LoadImage { chat, id })
+        }
+    });
+    cb!(on_show_versions, |u, id| u.show_versions(id));
+    cb!(on_goto_message, |u, id| u.goto_message(id));
+
+    // ── поиск
+    cb!(on_search, |u, q| u.search(q.to_string()));
+    cb!(on_search_open_result, |u, chat, id| {
+        if let Ok(chat) = chat.parse() {
+            u.open_chat(chat, Some(id))
+        }
+    });
+
+    cb!(on_open_picker, |u| u.toggle_picker());
+    cb!(on_insert_emoji, |u, e| u.insert_emoji(e.to_string()));
+    cb!(on_send_pick, |u, idx| {
+        if let Some(chat) = u.open {
+            let reply_to = u.reply_to.take();
+            u.app().set_reply_id(0);
+            u.tg.send(Cmd::SendDoc { chat, idx: idx as usize, reply_to })
+        }
+    });
+    cb!(on_open_profile, |u| u.open_profile());
+    cb!(on_toggle_mute, |u| {
+        if let Some(chat) = u.open {
+            let muted = !u.app().get_profile_muted();
+            u.app().set_profile_muted(muted);
+            u.tg.send(Cmd::SetMuted { chat, muted })
+        }
+    });
+    cb!(on_viewer_download, |u| {
+        if let Some(id) = u.viewer_msg {
+            u.download(id, false)
+        }
+    });
+    cb!(on_viewer_forward, |u| {
+        if let Some(id) = u.viewer_msg {
+            u.app().set_viewer_open(false);
+            u.start_forward(id)
+        }
+    });
+    cb!(on_viewer_external, |u| {
+        if let (Some(chat), Some(id)) = (u.open, u.viewer_msg) {
+            let p = config::media_dir().join(format!("{chat}_{id}.jpg"));
+            open_path(&p.to_string_lossy())
+        }
+    });
+    cb!(on_window_minimized, |u, m| {
+        u.minimized = m;
+        u.tg.send(Cmd::SetActive(u.visible && !m))
+    });
+}
+
+impl Ui {
+    fn start_demo(&mut self, panel: &str) {
+        use crate::demo;
+        self.demo = true;
+        let chats = demo::seed(&self.store);
+        self.apply(Event::Me {
+            id: demo::SAVED,
+            name: "Демо Пользователь".into(),
+            phone: "+7 900 000-00-00".into(),
+            username: "@demo".into(),
+        });
+        self.apply(Event::Auth(AuthState::Ready));
+        self.apply(Event::Chats(chats));
+        self.apply(Event::Folders(vec![
+            Folder {
+                id: 2,
+                title: "Личное".into(),
+                contacts: true,
+                non_contacts: true,
+                ..Default::default()
+            },
+            Folder {
+                id: 3,
+                title: "Работа".into(),
+                groups: true,
+                ..Default::default()
+            },
+        ]));
+        self.apply(Event::UserStatus { chat: demo::ALICE, text: "в сети".into() });
+        self.flush();
+        self.open_chat(demo::ALICE, None);
+        let msgs = self.store.load_latest(demo::ALICE, 50);
+        self.apply(Event::History {
+            chat: demo::ALICE,
+            msgs,
+            mode: HistoryMode::Replace,
+            at_start: false,
+        });
+        self.update_stats();
+        match panel {
+            "settings" => self.app().set_settings_open(true),
+            "versions" => self.show_versions(95),
+            "deleted" => self.show_deleted_log(),
+            "readall" => self.app().set_confirm_read_all(true),
+            "picker" => self.toggle_picker(),
+            "profile" => self.open_profile(),
+            "search" => {
+                self.app().set_search_open(true);
+                self.app().set_search_all(true);
+                self.search("сообщение".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn app(&self) -> App<'_> {
+        self.window.global::<App>()
+    }
+
+    fn toast(&self, text: impl AsRef<str>, error: bool) {
+        let app = self.app();
+        app.set_toast(ss(text));
+        app.set_toast_error(error);
+        app.set_toast_serial(app.get_toast_serial() + 1);
+    }
+
+    // ───────────── настройки ─────────────
+
+    fn push_settings(&self) {
+        let app = self.app();
+        let s = &self.settings;
+        app.set_ghost(s.ghost.enabled);
+        app.set_ghost_no_read(s.ghost.no_read);
+        app.set_ghost_no_online(s.ghost.no_online);
+        app.set_ghost_no_typing(s.ghost.no_typing);
+        app.set_ghost_read_on_send(s.ghost.read_on_send);
+        app.set_save_deleted(s.save_deleted);
+        app.set_save_edits(s.save_edits);
+        app.set_show_deleted(s.show_deleted);
+        app.set_auto_photos(s.auto_photos);
+        if let Some(t) = &self.tray {
+            t.set_ghost(s.ghost.enabled);
+        }
+    }
+
+    fn settings_changed(&mut self) {
+        let old_show_deleted = self.settings.show_deleted;
+        let app = self.window.global::<App>();
+        let s = &mut self.settings;
+        s.ghost.enabled = app.get_ghost();
+        s.ghost.no_read = app.get_ghost_no_read();
+        s.ghost.no_online = app.get_ghost_no_online();
+        s.ghost.no_typing = app.get_ghost_no_typing();
+        s.ghost.read_on_send = app.get_ghost_read_on_send();
+        s.save_deleted = app.get_save_deleted();
+        s.save_edits = app.get_save_edits();
+        s.show_deleted = app.get_show_deleted();
+        s.auto_photos = app.get_auto_photos();
+        self.settings.save();
+        self.tg.send(Cmd::SettingsChanged(self.settings.clone()));
+        if let Some(t) = &self.tray {
+            t.set_ghost(self.settings.ghost.enabled);
+        }
+        if old_show_deleted != self.settings.show_deleted {
+            self.rebuild_messages(None);
+        }
+        self.refresh_header();
+    }
+
+    fn toggle_ghost(&mut self) {
+        self.settings.ghost.enabled = !self.settings.ghost.enabled;
+        self.settings.save();
+        self.push_settings();
+        self.tg.send(Cmd::SettingsChanged(self.settings.clone()));
+        self.toast(
+            if self.settings.ghost.enabled {
+                "👻 Режим призрака включён: вас не видно в сети, прочтения не отправляются"
+            } else {
+                "Режим призрака выключен"
+            },
+            false,
+        );
+        self.refresh_header();
+    }
+
+    fn update_stats(&self) {
+        let (total, deleted, edits) = self.store.stats();
+        self.app().set_stats(ss(format!(
+            "В локальной базе: {total} сообщений, из них удалённых: {deleted}, сохранённых правок: {edits}."
+        )));
+    }
+
+    fn submit_api(&mut self, id: &str, hash: &str) {
+        let Ok(api_id) = id.trim().parse::<i32>() else {
+            self.toast("api_id должен быть числом", true);
+            return;
+        };
+        let hash = hash.trim();
+        if hash.len() != 32 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.toast("api_hash — это 32 символа (0-9, a-f)", true);
+            return;
+        }
+        self.settings.api_id = api_id;
+        self.settings.api_hash = hash.to_string();
+        self.settings.save();
+        self.app().set_screen(ss("connecting"));
+        self.tg.send(Cmd::Connect);
+    }
+
+    fn logout(&mut self) {
+        self.close_chat();
+        self.chats.clear();
+        self.avatars.clear();
+        self.chats_dirty = true;
+        self.app().set_screen(ss("connecting"));
+        self.tg.send(Cmd::Logout);
+    }
+
+    // ───────────── окно / трей ─────────────
+
+    fn show_window(&mut self) {
+        let _ = self.window.show();
+        self.window.window().set_minimized(false);
+        self.visible = true;
+        self.minimized = false;
+        self.tg.send(Cmd::SetActive(true));
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.visible = false;
+        self.tg.send(Cmd::SetActive(false));
+    }
+
+    fn tick(&mut self) {
+        let before = self.typing.len();
+        self.typing.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(6));
+        if self.typing.len() != before {
+            self.chats_dirty = true;
+            self.refresh_header();
+            self.flush();
+        }
+        if let Some((id, t)) = self.highlight
+            && t.elapsed() > Duration::from_millis(1500)
+        {
+            self.highlight = None;
+            self.refresh_row(id);
+        }
+    }
+
+    // ───────────── события воркера ─────────────
+
+    fn apply(&mut self, ev: Event) {
+        match ev {
+            Event::Auth(state) => {
+                let app = self.app();
+                app.set_busy(false);
+                match state {
+                    AuthState::NeedApi => app.set_screen(ss("api")),
+                    AuthState::Connecting => {
+                        if app.get_screen() != "main" {
+                            app.set_screen(ss("connecting"))
+                        }
+                    }
+                    AuthState::NeedPhone => app.set_screen(ss("phone")),
+                    AuthState::NeedCode => app.set_screen(ss("code")),
+                    AuthState::NeedPassword(hint) => {
+                        app.set_password_hint(ss(hint));
+                        app.set_screen(ss("password"));
+                    }
+                    AuthState::Ready => app.set_screen(ss("main")),
+                }
+            }
+            Event::Error(e) => {
+                self.app().set_busy(false);
+                self.toast(e, true);
+            }
+            Event::Info(s) => {
+                if !s.is_empty() {
+                    self.toast(s, false);
+                }
+            }
+            Event::Connection(s) => self.app().set_connection(ss(s)),
+            Event::Me { id, name, phone, username } => {
+                self.me_id = id;
+                let app = self.app();
+                app.set_me_initials(ss(initials(&name)));
+                app.set_me_name(ss(name));
+                app.set_me_phone(ss(phone));
+                app.set_me_username(ss(username));
+            }
+            Event::Chats(list) => {
+                self.chats = list.into_iter().map(|c| (c.id, c)).collect();
+                self.chats_dirty = true;
+                self.refresh_header();
+            }
+            Event::ChatUpdated(c) => {
+                let id = c.id;
+                let outbox_changed = self
+                    .chats
+                    .get(&id)
+                    .is_some_and(|old| old.read_outbox != c.read_outbox);
+                self.chats.insert(id, c);
+                self.chats_dirty = true;
+                if self.open == Some(id) {
+                    self.refresh_header();
+                    if outbox_changed {
+                        self.refresh_read_marks();
+                    }
+                }
+            }
+            Event::Folders(f) => {
+                self.folders = f;
+                self.chats_dirty = true;
+            }
+            Event::History { chat, msgs, mode, at_start } => {
+                if self.open == Some(chat) {
+                    self.apply_history(msgs, mode, at_start);
+                }
+            }
+            Event::MsgUpsert { row, is_new, notify } => {
+                if notify {
+                    self.maybe_notify(&row);
+                }
+                if self.open == Some(row.chat_id) {
+                    self.upsert_message(row, is_new);
+                }
+            }
+            Event::MsgDeleted { chat, ids, at } => {
+                if self.open == Some(chat) {
+                    for id in ids {
+                        if let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) {
+                            self.msgs[i].deleted_at = at;
+                            if self.settings.show_deleted {
+                                self.refresh_row(id);
+                            } else {
+                                self.remove_row(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::MsgRemoved { chat, ids } => {
+                if self.open == Some(chat) {
+                    for id in ids {
+                        if let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) {
+                            self.msgs.remove(i);
+                            self.remove_row(id);
+                        }
+                    }
+                }
+            }
+            Event::Image { chat, id, buf } => {
+                self.images.insert((chat, id), Image::from_rgba8(buf));
+                if self.open == Some(chat) {
+                    self.refresh_row(id);
+                }
+            }
+            Event::Avatar { chat, buf } => {
+                let img = Image::from_rgba8(buf);
+                if chat == self.me_id {
+                    self.app().set_me_avatar(img.clone());
+                    self.app().set_me_has_avatar(true);
+                }
+                self.avatars.insert(chat, img);
+                self.chats_dirty = true;
+                if self.open == Some(chat) {
+                    self.refresh_header();
+                }
+            }
+            Event::DownloadDone { chat, id, path, open } => {
+                self.downloading.remove(&(chat, id));
+                if self.open == Some(chat)
+                    && let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id)
+                {
+                    self.msgs[i].media_path = path.clone();
+                    self.refresh_row(id);
+                }
+                if open {
+                    open_path(&path);
+                } else {
+                    self.toast(format!("Сохранено: {path}"), false);
+                }
+            }
+            Event::DownloadFailed { chat, id } => {
+                self.downloading.remove(&(chat, id));
+                if self.open == Some(chat) {
+                    self.refresh_row(id);
+                }
+            }
+            Event::SyncProgress { chat, done, total, finished } => {
+                if finished {
+                    self.sync.remove(&chat);
+                    // Чат открыт и стоит в начале ленты — дать снова подгружать историю.
+                    if self.open == Some(chat) {
+                        self.app().set_history_start(false);
+                    }
+                } else {
+                    self.sync.insert(chat, (done, total));
+                }
+                self.refresh_sync_status();
+            }
+            Event::PickerSections(sections) => self.apply_picker_sections(sections),
+            Event::PickerThumb { idx, buf } => {
+                if let Some(&(gif, row, col)) = self.pick_pos.get(&idx) {
+                    let rows = if gif { &self.gif_cells } else { &self.sticker_cells };
+                    if let Some(model) = rows.get(row) {
+                        model.set_row_data(
+                            col,
+                            PickCell { idx: idx as i32, img: Image::from_rgba8(buf), loaded: true },
+                        );
+                    }
+                }
+            }
+            Event::Profile { chat, phone, username, about, members } => {
+                if self.open == Some(chat) {
+                    let app = self.app();
+                    app.set_profile_phone(ss(phone));
+                    app.set_profile_username(ss(username));
+                    app.set_profile_about(ss(about));
+                    app.set_profile_members(ss(members));
+                }
+            }
+            Event::ReadAllProgress { done, total } => {
+                self.app().set_read_all_progress(ss(if done < total {
+                    format!("Прочитываем… {done} / {total}")
+                } else {
+                    String::new()
+                }));
+            }
+            Event::SearchResults { chat, msgs } => {
+                if self.open == Some(chat) && !self.app().get_search_all() {
+                    let mut all = std::mem::take(&mut self.local_search);
+                    let known: HashSet<i32> = all.iter().map(|m| m.id).collect();
+                    all.extend(msgs.into_iter().filter(|m| !known.contains(&m.id)));
+                    all.sort_by(|a, b| b.date.cmp(&a.date));
+                    self.show_search(&all);
+                    self.local_search = all;
+                }
+            }
+            Event::Typing { chat, text } => {
+                self.typing.insert(chat, (text, Instant::now()));
+                self.chats_dirty = true;
+                if self.open == Some(chat) {
+                    self.refresh_header();
+                }
+            }
+            Event::UserStatus { chat, text } => {
+                self.statuses.insert(chat, text);
+                if self.open == Some(chat) {
+                    self.refresh_header();
+                }
+            }
+        }
+    }
+
+    /// Применить отложенные изменения (список чатов перестраивается один раз за пачку).
+    fn flush(&mut self) {
+        if self.chats_dirty {
+            self.chats_dirty = false;
+            self.rebuild_chats();
+        }
+    }
+
+    fn maybe_notify(&mut self, row: &MsgRow) {
+        let active = self.visible && !self.minimized;
+        if active && self.open == Some(row.chat_id) {
+            return;
+        }
+        if self
+            .last_notify
+            .get(&row.chat_id)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.last_notify.insert(row.chat_id, Instant::now());
+        let Some(chat) = self.chats.get(&row.chat_id) else { return };
+        let title = if chat.kind == ChatKind::Group && !row.sender_name.is_empty() {
+            format!("{} — {}", row.sender_name, chat.name)
+        } else {
+            chat.name.clone()
+        };
+        let body = media_preview(row);
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new()
+                .appname("Rustgram")
+                .summary(&title)
+                .body(&body)
+                .show();
+        });
+    }
+
+    // ───────────── список чатов ─────────────
+
+    fn in_folder(&self, c: &ChatRow) -> (bool, i32) {
+        match self.folder {
+            0 => (c.folder_id != 1, c.pinned),
+            1 => (c.folder_id == 1, c.pinned),
+            id => match self.folders.iter().find(|f| f.id == id) {
+                Some(f) => (
+                    f.matches(c),
+                    f.pinned.iter().position(|p| *p == c.id).map(|p| p as i32).unwrap_or(-1),
+                ),
+                None => (c.folder_id != 1, c.pinned),
+            },
+        }
+    }
+
+    fn chat_item(&self, c: &ChatRow, pin: i32) -> ChatItem {
+        let typing = self
+            .typing
+            .get(&c.id)
+            .map(|(t, _)| t.clone())
+            .unwrap_or_default();
+        let avatar = self.avatars.get(&c.id).cloned();
+        ChatItem {
+            id: ss(c.id.to_string()),
+            name: ss(&c.name),
+            initials: ss(initials(&c.name)),
+            color: if c.kind == ChatKind::Saved { Color::from_rgb_u8(0x4f, 0x9c, 0xe8) } else { color_for(c.id) },
+            has_avatar: avatar.is_some() && c.kind != ChatKind::Saved,
+            avatar: avatar.unwrap_or_default(),
+            preview: ss(&c.last_text),
+            time: ss(fmt_chat_time(c.last_date)),
+            unread: c.unread,
+            mentions: c.mentions,
+            muted: c.muted,
+            pinned: pin >= 0,
+            unread_mark: c.unread_mark,
+            out_state: if c.last_out && c.kind != ChatKind::Saved {
+                if c.top_id <= c.read_outbox { 2 } else { 1 }
+            } else {
+                0
+            },
+            typing: ss(typing),
+            kind: c.kind as i32,
+        }
+    }
+
+    fn rebuild_chats(&mut self) {
+        let filter = self.filter.clone();
+        let mut list: Vec<(&ChatRow, i32)> = self
+            .chats
+            .values()
+            .filter_map(|c| {
+                let (ok, pin) = self.in_folder(c);
+                (ok && (filter.is_empty() || c.name.to_lowercase().contains(&filter)))
+                    .then_some((c, pin))
+            })
+            .collect();
+        list.sort_by(|(a, pa), (b, pb)| match (*pa >= 0, *pb >= 0) {
+            (true, true) => pa.cmp(pb),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => b.last_date.cmp(&a.last_date).then(b.id.cmp(&a.id)),
+        });
+        let mut items: Vec<ChatItem> = list.iter().map(|(c, p)| self.chat_item(c, *p)).collect();
+        let mut order: Vec<i64> = list.iter().map(|(c, _)| c.id).collect();
+
+        // Строка «Архив» сверху основного списка, как в Telegram.
+        if self.folder == 0 && filter.is_empty() {
+            let mut archived: Vec<&ChatRow> =
+                self.chats.values().filter(|c| c.folder_id == 1).collect();
+            if !archived.is_empty() {
+                archived.sort_by(|a, b| b.last_date.cmp(&a.last_date));
+                let unread = archived.iter().filter(|c| c.unread > 0 || c.unread_mark).count();
+                let preview = archived
+                    .iter()
+                    .take(6)
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                items.insert(
+                    0,
+                    ChatItem {
+                        id: ss("archive"),
+                        name: ss("Архив"),
+                        preview: ss(preview),
+                        unread: unread as i32,
+                        muted: true,
+                        kind: 5,
+                        ..Default::default()
+                    },
+                );
+                order.insert(0, i64::MIN);
+            }
+        }
+
+        // Если порядок не изменился — обновляем только изменившиеся строки
+        // (список не пересоздаётся, прокрутка не прыгает).
+        if order == self.chat_order && self.chat_model.row_count() == items.len() {
+            for (i, item) in items.into_iter().enumerate() {
+                if self.chat_model.row_data(i).as_ref() != Some(&item) {
+                    self.chat_model.set_row_data(i, item);
+                }
+            }
+        } else {
+            self.chat_model.set_vec(items);
+            self.chat_order = order;
+        }
+
+        // Вкладки папок с числом непрочитанных чатов.
+        let count = |pred: &dyn Fn(&ChatRow) -> bool| -> i32 {
+            self.chats
+                .values()
+                .filter(|c| (c.unread > 0 || c.unread_mark) && !c.muted && pred(c))
+                .count() as i32
+        };
+        let mut tabs = vec![FolderItem {
+            id: 0,
+            title: ss("Все чаты"),
+            unread: count(&|c| c.folder_id != 1),
+        }];
+        for f in &self.folders {
+            tabs.push(FolderItem {
+                id: f.id,
+                title: ss(if f.emoticon.is_empty() {
+                    f.title.clone()
+                } else {
+                    format!("{} {}", f.emoticon, f.title)
+                }),
+                unread: count(&|c| f.matches(c)),
+            });
+        }
+        // Вкладка архива видна, только пока он открыт (вход — строкой «Архив»).
+        if self.folder == 1 {
+            tabs.push(FolderItem {
+                id: 1,
+                title: ss("Архив"),
+                unread: count(&|c| c.folder_id == 1),
+            });
+        }
+        let same = self.folder_model.row_count() == tabs.len()
+            && tabs
+                .iter()
+                .enumerate()
+                .all(|(i, t)| self.folder_model.row_data(i).as_ref() == Some(t));
+        if !same {
+            self.folder_model.set_vec(tabs);
+        }
+
+        // Значок непрочитанного в трее.
+        if let Some(t) = &self.tray {
+            t.set_unread(count(&|_| true));
+        }
+    }
+
+    fn fill_forward(&self, q: &str) {
+        let mut list: Vec<&ChatRow> = self
+            .chats
+            .values()
+            .filter(|c| c.can_write && (q.is_empty() || c.name.to_lowercase().contains(q)))
+            .collect();
+        list.sort_by(|a, b| {
+            (b.kind == ChatKind::Saved)
+                .cmp(&(a.kind == ChatKind::Saved))
+                .then(b.last_date.cmp(&a.last_date))
+        });
+        let items: Vec<ChatItem> = list.iter().take(300).map(|c| self.chat_item(c, -1)).collect();
+        self.forward_model.set_vec(items);
+    }
+
+    // ───────────── открытый чат ─────────────
+
+    fn close_chat(&mut self) {
+        if let Some(old) = self.open.take() {
+            let draft = self.app().get_draft().to_string();
+            if draft.is_empty() {
+                self.drafts.remove(&old);
+            } else {
+                self.drafts.insert(old, draft);
+            }
+            self.tg.send(Cmd::CloseChat);
+        }
+        self.msgs.clear();
+        self.shown.clear();
+        self.msg_model.set_vec(Vec::new());
+        self.reply_to = None;
+        self.editing = None;
+        let app = self.app();
+        app.set_open_id(ss(""));
+        app.set_reply_id(0);
+        app.set_edit_id(0);
+        app.set_draft(ss(""));
+    }
+
+    fn open_chat(&mut self, id: i64, at: Option<i32>) {
+        if self.open == Some(id) {
+            match at {
+                Some(msg) => self.goto_message(msg),
+                None => self.app().set_focus_request(self.app().get_focus_request() + 1),
+            }
+            return;
+        }
+        self.close_chat();
+        self.open = Some(id);
+        self.detached = at.is_some();
+        self.older_pending = false;
+        self.refresh_sync_status();
+        self.search_model.set_vec(Vec::new());
+        self.local_search.clear();
+        let app = self.app();
+        app.set_open_id(ss(id.to_string()));
+        app.set_history_start(false);
+        app.set_loading_older(false);
+        app.set_at_bottom(true);
+        app.set_search_status(ss(""));
+        app.set_draft(ss(self.drafts.get(&id).cloned().unwrap_or_default()));
+        app.set_focus_request(app.get_focus_request() + 1);
+        self.refresh_header();
+        match at {
+            Some(msg) => self.tg.send(Cmd::JumpTo { chat: id, id: msg }),
+            None => self.tg.send(Cmd::OpenChat(id)),
+        }
+    }
+
+    fn refresh_header(&self) {
+        let Some(id) = self.open else { return };
+        let app = self.app();
+        let chat = self.chats.get(&id);
+        let name = chat.map(|c| c.name.clone()).unwrap_or_default();
+        let kind = chat.map(|c| c.kind).unwrap_or_default();
+        let typing = self.typing.get(&id).map(|(t, _)| t.clone());
+        let (status, active) = match typing {
+            Some(t) => (t, true),
+            None => match kind {
+                ChatKind::Saved => ("заметки для себя".to_string(), false),
+                ChatKind::Bot => ("бот".to_string(), false),
+                ChatKind::Group => ("группа".to_string(), false),
+                ChatKind::Channel => ("канал".to_string(), false),
+                ChatKind::User => {
+                    let s = self.statuses.get(&id).cloned().unwrap_or_else(|| "был(а) недавно".into());
+                    let online = s == "в сети";
+                    (s, online)
+                }
+            },
+        };
+        app.set_open_name(ss(&name));
+        app.set_open_status(ss(status));
+        app.set_open_status_active(active);
+        app.set_open_initials(ss(initials(&name)));
+        app.set_open_color(color_for(id));
+        let avatar = self.avatars.get(&id).cloned();
+        app.set_open_has_avatar(avatar.is_some() && kind != ChatKind::Saved);
+        app.set_open_avatar(avatar.unwrap_or_default());
+        app.set_open_read_only(chat.is_some_and(|c| !c.can_write));
+        // Кнопка «Прочитать» нужна, когда призрак не даёт прочитать автоматически.
+        let unread = chat.map(|c| if c.unread_mark && c.unread == 0 { 1 } else { c.unread }).unwrap_or(0);
+        app.set_open_unread(if self.settings.ghost.block_read() { unread } else { 0 });
+    }
+
+    fn build_item(&self, m: &MsgRow, prev: Option<&MsgRow>) -> MessageItem {
+        let chat = self.chats.get(&m.chat_id);
+        let is_group = chat.is_some_and(|c| c.kind == ChatKind::Group);
+        let new_day = prev.is_none_or(|p| dt(p.date).day_number() != dt(m.date).day_number());
+        // Сообщение только из 1–3 эмодзи показываем крупно, как в Telegram.
+        let jumbo = !m.service && m.media_kind == MediaKind::None && {
+            use unicode_segmentation::UnicodeSegmentation;
+            let gs: Vec<&str> = m.text.graphemes(true).filter(|g| !g.trim().is_empty()).collect();
+            !gs.is_empty() && gs.len() <= 3 && gs.iter().all(|g| emoji::is_emoji(g))
+        };
+        let lines = self.rich_lines(m, jumbo);
+        let show_sender = is_group
+            && !m.out
+            && !m.service
+            && (new_day || prev.is_none_or(|p| p.sender_id != m.sender_id || p.service));
+
+        let (reply_name, reply_text) = if m.reply_to != 0 {
+            let r = match self.msgs.binary_search_by_key(&m.reply_to, |x| x.id) {
+                Ok(i) => Some(self.msgs[i].clone()),
+                Err(_) => self.store.get_message(m.chat_id, m.reply_to),
+            };
+            match r {
+                Some(r) => (
+                    if r.out { "Вы".to_string() } else { r.sender_name.clone() },
+                    media_preview(&r),
+                ),
+                None => ("Сообщение".into(), "…".into()),
+            }
+        } else {
+            (String::new(), String::new())
+        };
+
+        let key = (m.chat_id, m.id);
+        let image = self.images.get(&key);
+        let has_image = m.media_kind.is_inline_image();
+        let (iw, ih) = fit_size(m.media_w, m.media_h, m.media_kind);
+        let size = if m.media_size > 0 { tg::format_size(m.media_size) } else { String::new() };
+        let missed_call = m.media_kind == MediaKind::Call && m.media_h == 1;
+        let (title, sub) = match m.media_kind {
+            MediaKind::Call => {
+                let dur = if m.media_w > 0 {
+                    format!(" · {}:{:02}", m.media_w / 60, m.media_w % 60)
+                } else {
+                    String::new()
+                };
+                (m.media_desc.clone(), format!("{}{dur}", fmt_time(m.date)))
+            }
+            MediaKind::Voice => ("Голосовое сообщение".to_string(), format!("{} · {size}", m.media_desc.trim_start_matches("Голосовое "))),
+            MediaKind::Gif => ("GIF".into(), size),
+            MediaKind::Photo => ("Фото".into(), size),
+            MediaKind::AnimatedSticker => (m.media_desc.clone(), String::new()),
+            _ => (m.media_desc.clone(), size),
+        };
+        let read = m.out && chat.is_some_and(|c| c.read_outbox >= m.id);
+
+        MessageItem {
+            id: m.id,
+            out: m.out,
+            service: m.service,
+            day: ss(if new_day { fmt_day(m.date) } else { String::new() }),
+            sender: ss(&m.sender_name),
+            sender_color: name_color_for(m.sender_id),
+            show_sender,
+            text: ss(&m.text),
+            time: ss(fmt_time(m.date)),
+            edited: m.edit_date != 0,
+            edits: m.edits,
+            deleted: m.deleted_at != 0,
+            deleted_time: ss(if m.deleted_at != 0 { fmt_short(m.deleted_at) } else { String::new() }),
+            fwd: ss(&m.fwd_from),
+            reply_id: m.reply_to,
+            reply_name: ss(reply_name),
+            reply_text: ss(reply_text),
+            media_kind: m.media_kind as i32,
+            media_title: ss(title),
+            media_sub: ss(sub),
+            has_image,
+            image_loaded: image.is_some(),
+            image: image.cloned().unwrap_or_default(),
+            img_w: iw,
+            img_h: ih,
+            downloading: missed_call
+                || self.downloading.contains(&key)
+                || (has_image && image.is_none() && self.image_requested.contains(&key)),
+            downloaded: !m.media_path.is_empty(),
+            read,
+            highlight: self.highlight.is_some_and(|(h, _)| h == m.id),
+            compact: !jumbo
+                && m.media_kind == MediaKind::None
+                && m.reply_to == 0
+                && m.fwd_from.is_empty()
+                && !show_sender
+                && !m.text.contains(char::from(10))
+                && m.text.chars().count() <= 42,
+            cont: !new_day
+                && prev.is_some_and(|p| {
+                    !p.service && p.sender_id == m.sender_id && p.out == m.out && m.date - p.date < 600
+                }),
+            rich: lines.is_some(),
+            lines: ModelRc::new(VecModel::from(lines.unwrap_or_default())),
+            jumbo,
+        }
+    }
+
+    fn visible_msgs(&self) -> Vec<&MsgRow> {
+        self.msgs
+            .iter()
+            .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
+            .collect()
+    }
+
+    /// Перестроить ленту целиком; `scroll_to` — строка, к которой прокрутить.
+    /// Перестроить ленту целиком; `scroll` — (строка, режим прокрутки):
+    /// 0 — вниз, 1 — показать строку, 2 — удержать строку после подгрузки старых.
+    fn rebuild_messages(&mut self, scroll: Option<(usize, i32)>) {
+        let visible = self.visible_msgs();
+        let mut items = Vec::with_capacity(visible.len());
+        let mut prev: Option<&MsgRow> = None;
+        for m in &visible {
+            items.push(self.build_item(m, prev));
+            prev = Some(m);
+        }
+        let ids: Vec<i32> = visible.iter().map(|m| m.id).collect();
+        self.shown = ids;
+        self.msg_model.set_vec(items);
+        if let Some((row, mode)) = scroll {
+            self.scroll_to(row, mode);
+        }
+        self.request_images();
+    }
+
+    fn scroll_to(&self, row: usize, mode: i32) {
+        let app = self.app();
+        app.set_scroll_mode(mode);
+        app.set_scroll_row(row as i32);
+        app.set_scroll_request(app.get_scroll_request() + 1);
+    }
+
+    fn scroll_bottom(&self) {
+        if !self.shown.is_empty() {
+            self.scroll_to(self.shown.len() - 1, 0);
+        }
+        self.app().set_at_bottom(true);
+    }
+
+    fn request_images(&mut self) {
+        if !self.settings.auto_photos {
+            return;
+        }
+        let Some(chat) = self.open else { return };
+        let wanted: Vec<i32> = self
+            .msgs
+            .iter()
+            .rev()
+            .filter(|m| m.media_kind.is_inline_image())
+            .filter(|m| !self.images.contains_key(&(chat, m.id)))
+            .filter(|m| !self.image_requested.contains(&(chat, m.id)))
+            .take(80)
+            .map(|m| m.id)
+            .collect();
+        for id in wanted {
+            self.image_requested.insert((chat, id));
+            self.tg.send(Cmd::LoadImage { chat, id });
+        }
+    }
+
+    fn refresh_row(&self, id: i32) {
+        let Some(idx) = self.shown.iter().position(|x| *x == id) else { return };
+        let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return };
+        let prev = self.prev_visible(i);
+        let item = self.build_item(&self.msgs[i], prev);
+        if idx < self.msg_model.row_count() {
+            self.msg_model.set_row_data(idx, item);
+        }
+    }
+
+    fn prev_visible(&self, i: usize) -> Option<&MsgRow> {
+        self.msgs[..i]
+            .iter()
+            .rev()
+            .find(|m| self.settings.show_deleted || m.deleted_at == 0)
+    }
+
+    fn remove_row(&mut self, id: i32) {
+        if let Some(idx) = self.shown.iter().position(|x| *x == id) {
+            self.shown.remove(idx);
+            if idx < self.msg_model.row_count() {
+                self.msg_model.remove(idx);
+            }
+        }
+    }
+
+    fn refresh_read_marks(&self) {
+        let Some(chat) = self.open.and_then(|id| self.chats.get(&id)) else { return };
+        for (idx, id) in self.shown.iter().enumerate() {
+            if let Some(mut item) = self.msg_model.row_data(idx)
+                && item.out
+                && !item.read
+                && *id <= chat.read_outbox
+            {
+                item.read = true;
+                self.msg_model.set_row_data(idx, item);
+            }
+        }
+    }
+
+    fn apply_history(&mut self, msgs: Vec<MsgRow>, mode: HistoryMode, at_start: bool) {
+        self.app().set_loading_older(false);
+        if mode == HistoryMode::Prepend {
+            self.older_pending = false;
+        }
+        if at_start {
+            self.app().set_history_start(true);
+        }
+        match mode {
+            HistoryMode::Replace => {
+                if self.detached {
+                    return;
+                }
+                // Сохраняем подгруженные ранее старые сообщения, если они примыкают.
+                let min_new = msgs.first().map(|m| m.id).unwrap_or(i32::MAX);
+                let mut keep: Vec<MsgRow> = self
+                    .msgs
+                    .drain(..)
+                    .filter(|m| m.id < min_new)
+                    .collect();
+                keep.extend(msgs);
+                self.msgs = keep;
+                let was_empty = self.shown.is_empty();
+                let at_bottom = self.app().get_at_bottom();
+                let n = self.visible_msgs().len();
+                self.rebuild_messages(if was_empty || at_bottom {
+                    n.checked_sub(1).map(|r| (r, 0))
+                } else {
+                    None
+                });
+                // Сообщений меньше, чем помещается на экран, — сразу подгружаем старые.
+                if n < 25 && !at_start && !self.app().get_history_start() {
+                    self.load_older();
+                }
+            }
+            HistoryMode::Prepend => {
+                let first = self.msgs.first().map(|m| m.id).unwrap_or(i32::MAX);
+                let older: Vec<MsgRow> = msgs.into_iter().filter(|m| m.id < first).collect();
+                if older.is_empty() {
+                    self.app().set_history_start(true);
+                    return;
+                }
+                let added = older
+                    .iter()
+                    .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
+                    .count();
+                let mut all = older;
+                all.append(&mut self.msgs);
+                self.msgs = all;
+                // Держим на экране то же сообщение, что было первым.
+                self.rebuild_messages(Some((added, 2)));
+            }
+            HistoryMode::Around(target) => {
+                self.detached = true;
+                self.msgs = msgs;
+                self.highlight = Some((target, Instant::now()));
+                let row = self
+                    .visible_msgs()
+                    .iter()
+                    .position(|m| m.id >= target)
+                    .unwrap_or(0);
+                self.rebuild_messages(Some((row, 1)));
+                self.app().set_at_bottom(false);
+            }
+        }
+    }
+
+    fn upsert_message(&mut self, row: MsgRow, is_new: bool) {
+        match self.msgs.binary_search_by_key(&row.id, |m| m.id) {
+            Ok(i) => {
+                let id = row.id;
+                self.msgs[i] = row;
+                self.refresh_row(id);
+            }
+            Err(i) => {
+                if self.detached {
+                    return;
+                }
+                let at_bottom = self.app().get_at_bottom();
+                let visible = self.settings.show_deleted || row.deleted_at == 0;
+                if i == self.msgs.len() {
+                    let out = row.out;
+                    self.msgs.push(row);
+                    if visible {
+                        let last = self.msgs.len() - 1;
+                        let item = self.build_item(&self.msgs[last], self.prev_visible(last));
+                        self.shown.push(self.msgs[last].id);
+                        self.msg_model.push(item);
+                    }
+                    if is_new && (at_bottom || out) {
+                        self.scroll_bottom();
+                    }
+                } else {
+                    self.msgs.insert(i, row);
+                    self.rebuild_messages(None);
+                }
+                self.request_images();
+            }
+        }
+    }
+
+    fn load_older(&mut self) {
+        let Some(chat) = self.open else { return };
+        if self.older_pending {
+            return;
+        }
+        match self.msgs.first() {
+            Some(first) if self.demo => {
+                let rows = self.store.load_before(chat, first.id, 100);
+                let at_start = rows.len() < 100;
+                self.older_pending = true;
+                self.apply_history(rows, HistoryMode::Prepend, at_start);
+            }
+            Some(first) => {
+                self.older_pending = true;
+                self.app().set_loading_older(true);
+                self.tg.send(Cmd::LoadOlder { chat, before: first.id });
+            }
+            None => self.app().set_loading_older(false),
+        }
+    }
+
+    fn refresh_sync_status(&self) {
+        let app = self.app();
+        match self.open.and_then(|c| self.sync.get(&c)) {
+            Some((done, total)) => {
+                app.set_syncing(true);
+                app.set_sync_status(ss(if *total > 0 {
+                    format!("загрузка истории: {done} из {total}")
+                } else {
+                    "загрузка истории…".to_string()
+                }));
+            }
+            None => {
+                app.set_syncing(false);
+                app.set_sync_status(ss(""));
+            }
+        }
+    }
+
+    fn scroll_to_latest(&mut self) {
+        if self.detached
+            && let Some(chat) = self.open
+        {
+            self.detached = false;
+            self.older_pending = false;
+            self.msgs.clear();
+            self.shown.clear();
+            self.msg_model.set_vec(Vec::new());
+            self.app().set_history_start(false);
+            self.tg.send(Cmd::OpenChat(chat));
+        } else {
+            self.scroll_bottom();
+        }
+    }
+
+    fn goto_message(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        if let Some(row) = self.shown.iter().position(|x| *x == id) {
+            self.highlight = Some((id, Instant::now()));
+            self.refresh_row(id);
+            self.scroll_to(row, 1);
+        } else {
+            self.tg.send(Cmd::JumpTo { chat, id });
+        }
+    }
+
+    // ───────────── отправка и действия ─────────────
+
+    fn send(&mut self, text: String) {
+        let Some(chat) = self.open else { return };
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(id) = self.editing.take() {
+            self.tg.send(Cmd::Edit { chat, id, text });
+        } else {
+            let reply_to = self.reply_to.take();
+            if self.detached {
+                self.scroll_to_latest();
+            }
+            self.tg.send(Cmd::Send { chat, text, reply_to });
+        }
+        self.drafts.remove(&chat);
+        let app = self.app();
+        app.set_draft(ss(""));
+        app.set_reply_id(0);
+        app.set_edit_id(0);
+    }
+
+    fn cancel_compose(&mut self) {
+        let was_edit = self.editing.take().is_some();
+        self.reply_to = None;
+        let app = self.app();
+        app.set_reply_id(0);
+        app.set_edit_id(0);
+        if was_edit {
+            app.set_draft(ss(""));
+        }
+    }
+
+    fn find(&self, id: i32) -> Option<&MsgRow> {
+        self.msgs
+            .binary_search_by_key(&id, |m| m.id)
+            .ok()
+            .map(|i| &self.msgs[i])
+    }
+
+    fn start_reply(&mut self, id: i32) {
+        let Some(m) = self.find(id).cloned() else { return };
+        self.editing = None;
+        self.reply_to = Some(id);
+        let app = self.app();
+        app.set_edit_id(0);
+        app.set_reply_id(id);
+        app.set_reply_name(ss(if m.out { "Ответ себе".to_string() } else { format!("Ответ {}", m.sender_name) }));
+        app.set_reply_text(ss(media_preview(&m)));
+        app.set_focus_request(app.get_focus_request() + 1);
+    }
+
+    fn start_edit(&mut self, id: i32) {
+        let target = if id < 0 {
+            self.msgs
+                .iter()
+                .rev()
+                .find(|m| m.out && m.deleted_at == 0 && !m.service)
+                .cloned()
+        } else {
+            self.find(id).cloned()
+        };
+        let Some(m) = target else { return };
+        if !m.out {
+            return;
+        }
+        self.reply_to = None;
+        self.editing = Some(m.id);
+        let app = self.app();
+        app.set_reply_id(0);
+        app.set_edit_id(m.id);
+        app.set_reply_text(ss(media_preview(&m)));
+        app.set_draft(ss(&m.text));
+        app.set_focus_request(app.get_focus_request() + 1);
+    }
+
+    fn delete(&mut self, id: i32, revoke: bool) {
+        let Some(chat) = self.open else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        if m.deleted_at != 0 {
+            // Сообщение уже удалено на сервере — убираем только нашу копию.
+            self.store.remove_messages(Some(chat), &[id]);
+            if let Ok(i) = self.msgs.binary_search_by_key(&id, |x| x.id) {
+                self.msgs.remove(i);
+            }
+            self.remove_row(id);
+            self.update_stats();
+            return;
+        }
+        self.tg.send(Cmd::Delete { chat, ids: vec![id], revoke });
+    }
+
+    fn copy_text(&self, id: i32) {
+        let Some(m) = self.find(id) else { return };
+        let text = if m.text.is_empty() { m.media_desc.clone() } else { m.text.clone() };
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Ok(()) => self.toast("Текст скопирован", false),
+            Err(e) => self.toast(format!("Не удалось скопировать: {e}"), true),
+        }
+    }
+
+    fn start_forward(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        self.forward_from = chat;
+        self.forward_ids = vec![id];
+        self.fill_forward("");
+        self.app().set_forward_open(true);
+    }
+
+    fn download(&mut self, id: i32, open: bool) {
+        let Some(chat) = self.open else { return };
+        self.downloading.insert((chat, id));
+        self.refresh_row(id);
+        self.tg.send(Cmd::Download { chat, id, open });
+    }
+
+    fn open_file(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        // Фото открываем во встроенном просмотрщике.
+        let cached_photo = config::media_dir().join(format!("{chat}_{id}.jpg"));
+        if m.media_kind == MediaKind::Photo && cached_photo.exists() {
+            self.open_viewer(&m, cached_photo);
+            return;
+        }
+        if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
+            open_path(&m.media_path);
+            return;
+        }
+        // Фото/стикер, уже показанные в ленте, лежат в кэше.
+        let ext = if m.media_kind == MediaKind::Sticker { "webp" } else { "jpg" };
+        let cached = config::media_dir().join(format!("{chat}_{id}.{ext}"));
+        if m.media_kind.is_inline_image() && cached.exists() {
+            open_path(&cached.to_string_lossy());
+            return;
+        }
+        self.download(id, true);
+    }
+
+    fn open_viewer(&mut self, m: &MsgRow, path: std::path::PathBuf) {
+        let app = self.app();
+        app.set_viewer_loaded(false);
+        app.set_viewer_title(ss(format!(
+            "{} · {}",
+            if m.out { "Вы".to_string() } else { m.sender_name.clone() },
+            fmt_full(m.date)
+        )));
+        app.set_viewer_open(true);
+        self.viewer_msg = Some(m.id);
+        // Декодируем в фоне, чтобы окно не подвисало на больших фото.
+        let weak = self.window.as_weak();
+        std::thread::spawn(move || {
+            if let Some(buf) = tg::decode_image(&path, 2048, false) {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak.upgrade() {
+                        let app = w.global::<App>();
+                        app.set_viewer_image(Image::from_rgba8(buf));
+                        app.set_viewer_loaded(true);
+                    }
+                });
+            }
+        });
+    }
+
+    // ───────────── правые панели ─────────────
+
+    fn close_right_panels(&self) {
+        let app = self.app();
+        app.set_picker_open(false);
+        app.set_profile_open(false);
+        app.set_search_open(false);
+    }
+
+    fn toggle_picker(&mut self) {
+        let open = !self.app().get_picker_open();
+        self.close_right_panels();
+        self.app().set_picker_open(open);
+        if open {
+            if self.app().get_emoji_rows().row_count() == 0 {
+                self.rebuild_emoji_rows();
+            }
+            if !self.picker_requested && !self.demo {
+                self.picker_requested = true;
+                self.app().set_picker_loading(true);
+                self.tg.send(Cmd::LoadPicker);
+            }
+        }
+    }
+
+    fn rebuild_emoji_rows(&mut self) {
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        if !self.settings.recent_emoji.is_empty() {
+            sections.push(("Недавние".into(), self.settings.recent_emoji.clone()));
+        }
+        for (title, list) in EMOJI {
+            sections.push((title.to_string(), list.split_whitespace().map(str::to_string).collect()));
+        }
+        let mut rows = Vec::new();
+        self.emoji_cells.clear();
+        self.emoji_pos.clear();
+        for (title, items) in sections {
+            for (i, chunk) in items.chunks(8).enumerate() {
+                let row = self.emoji_cells.len();
+                let cells: Vec<EmojiCell> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(col, e)| {
+                        self.emoji_pos.entry(e.clone()).or_default().push((row, col));
+                        let img = self.emoji_imgs.get(&(e.clone(), emoji::SMALL)).cloned();
+                        if img.is_none() {
+                            self.emoji.request(e, emoji::SMALL);
+                        }
+                        EmojiCell { e: ss(e), loaded: img.is_some(), img: img.unwrap_or_default() }
+                    })
+                    .collect();
+                let model = Rc::new(VecModel::from(cells));
+                self.emoji_cells.push(model.clone());
+                rows.push(EmojiRow {
+                    title: ss(if i == 0 { title.as_str() } else { "" }),
+                    items: ModelRc::from(model),
+                });
+            }
+        }
+        self.app().set_emoji_rows(ModelRc::new(VecModel::from(rows)));
+    }
+
+    /// Картинка эмодзи загрузилась (или её нет — `None`).
+    fn on_emoji(&mut self, e: String, size: u32, buf: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>) {
+        if let Some(buf) = buf {
+            let img = Image::from_rgba8(buf);
+            self.emoji_imgs.insert((e.clone(), size), img.clone());
+            if size == emoji::SMALL
+                && let Some(pos) = self.emoji_pos.get(&e)
+            {
+                for &(row, col) in pos {
+                    if let Some(model) = self.emoji_cells.get(row) {
+                        model.set_row_data(
+                            col,
+                            EmojiCell { e: ss(&e), img: img.clone(), loaded: true },
+                        );
+                    }
+                }
+            }
+        }
+        let waiting = self.emoji_wait.borrow_mut().remove(&(e, size)).unwrap_or_default();
+        for (chat, id) in waiting {
+            if self.open == Some(chat) {
+                self.refresh_row(id);
+            }
+        }
+    }
+
+    /// Картинка эмодзи из кэша; если её ещё нет — запрос загрузки.
+    fn emoji_image(&self, e: &str, size: u32, msg: (i64, i32)) -> Option<Image> {
+        let key = (e.to_string(), size);
+        if let Some(img) = self.emoji_imgs.get(&key) {
+            return Some(img.clone());
+        }
+        self.emoji.request(e, size);
+        self.emoji_wait.borrow_mut().entry(key).or_default().insert(msg);
+        None
+    }
+
+    /// Разбивает текст на слова и эмодзи-картинки. `None` — эмодзи нет.
+    fn rich_lines(&self, m: &MsgRow, jumbo: bool) -> Option<Vec<RichLine>> {
+        use unicode_segmentation::UnicodeSegmentation;
+        if m.text.is_empty() || m.text.len() > 2000 || !m.text.graphemes(true).any(emoji::is_emoji) {
+            return None;
+        }
+        let size = if jumbo { emoji::BIG } else { emoji::SMALL };
+        let key = (m.chat_id, m.id);
+        let mut lines = Vec::new();
+        for line in m.text.split('\n') {
+            let mut segs: Vec<Seg> = Vec::new();
+            let mut cur = String::new();
+            let flush = |cur: &mut String, segs: &mut Vec<Seg>| {
+                if !cur.is_empty() {
+                    segs.push(Seg { text: ss(&*cur), ..Default::default() });
+                    cur.clear();
+                }
+            };
+            for g in line.graphemes(true) {
+                if emoji::is_emoji(g) {
+                    flush(&mut cur, &mut segs);
+                    let img = self.emoji_image(g, size, key);
+                    segs.push(Seg {
+                        text: ss(g),
+                        emoji: true,
+                        loaded: img.is_some(),
+                        img: img.unwrap_or_default(),
+                    });
+                } else if g == " " {
+                    if !jumbo {
+                        cur.push(' ');
+                        flush(&mut cur, &mut segs);
+                    }
+                } else {
+                    cur.push_str(g);
+                }
+            }
+            flush(&mut cur, &mut segs);
+            if segs.is_empty() {
+                segs.push(Seg { text: ss(" "), ..Default::default() });
+            }
+            let w: f32 = segs
+                .iter()
+                .map(|s| if s.emoji { 20.0 } else { text_width(&s.text) })
+                .sum();
+            lines.push(RichLine { segs: ModelRc::new(VecModel::from(segs)), w: w + 2.0 });
+        }
+        Some(lines)
+    }
+
+    fn insert_emoji(&mut self, e: String) {
+        let app = self.app();
+        let mut draft = app.get_draft().to_string();
+        draft.push_str(&e);
+        app.set_draft(ss(draft));
+        app.set_focus_request(app.get_focus_request() + 1);
+        let recent = &mut self.settings.recent_emoji;
+        recent.retain(|x| *x != e);
+        recent.insert(0, e);
+        recent.truncate(16);
+        self.settings.save();
+    }
+
+    fn apply_picker_sections(&mut self, sections: Vec<(String, bool, Vec<usize>)>) {
+        self.app().set_picker_loading(false);
+        self.sticker_cells.clear();
+        self.gif_cells.clear();
+        self.pick_pos.clear();
+        let mut sticker_rows = Vec::new();
+        let mut gif_rows = Vec::new();
+        for (title, gif, idxs) in sections {
+            let per_row = if gif { 2 } else { 4 };
+            for (i, chunk) in idxs.chunks(per_row).enumerate() {
+                let cells = Rc::new(VecModel::from(
+                    chunk
+                        .iter()
+                        .map(|&idx| PickCell { idx: idx as i32, img: Image::default(), loaded: false })
+                        .collect::<Vec<_>>(),
+                ));
+                let store = if gif { &mut self.gif_cells } else { &mut self.sticker_cells };
+                for (col, &idx) in chunk.iter().enumerate() {
+                    self.pick_pos.insert(idx, (gif, store.len(), col));
+                }
+                store.push(cells.clone());
+                let row = PickRow {
+                    title: ss(if i == 0 && !gif { title.as_str() } else { "" }),
+                    gif,
+                    items: ModelRc::from(cells),
+                };
+                if gif { gif_rows.push(row) } else { sticker_rows.push(row) }
+            }
+        }
+        let app = self.app();
+        app.set_sticker_rows(ModelRc::new(VecModel::from(sticker_rows)));
+        app.set_gif_rows(ModelRc::new(VecModel::from(gif_rows)));
+    }
+
+    fn open_profile(&mut self) {
+        let Some(chat) = self.open else { return };
+        let open = !self.app().get_profile_open();
+        self.close_right_panels();
+        let app = self.app();
+        app.set_profile_open(open);
+        if open {
+            app.set_profile_phone(ss(""));
+            app.set_profile_username(ss(""));
+            app.set_profile_about(ss(""));
+            app.set_profile_members(ss(""));
+            app.set_profile_muted(self.chats.get(&chat).is_some_and(|c| c.muted));
+            self.tg.send(Cmd::LoadProfile(chat));
+        }
+    }
+
+    fn show_versions(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        let mut items: Vec<VersionItem> = self
+            .store
+            .edits(chat, id)
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| VersionItem {
+                label: ss(format!("Версия {} · {}", i + 1, fmt_full(e.date))),
+                text: ss(if e.text.is_empty() { e.media_desc } else { e.text }),
+                current: false,
+            })
+            .collect();
+        items.push(VersionItem {
+            label: ss(format!(
+                "Текущая · {}",
+                fmt_full(if m.edit_date != 0 { m.edit_date } else { m.date })
+            )),
+            text: ss(&m.text),
+            current: true,
+        });
+        let app = self.app();
+        app.set_versions_title(ss(format!("История изменений ({})", items.len() - 1)));
+        app.set_versions(ModelRc::new(VecModel::from(items)));
+        app.set_versions_open(true);
+    }
+
+    fn typing(&mut self) {
+        let Some(chat) = self.open else { return };
+        if self.last_typing.elapsed() > Duration::from_secs(4) && self.editing.is_none() {
+            self.last_typing = Instant::now();
+            self.tg.send(Cmd::Typing(chat));
+        }
+    }
+
+    fn attach(&mut self) {
+        let Some(chat) = self.open else { return };
+        let reply_to = self.reply_to.take();
+        self.app().set_reply_id(0);
+        let tg = self.tg.clone();
+        std::thread::spawn(move || {
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("Отправить файлы")
+                .pick_files()
+                && !paths.is_empty()
+            {
+                tg.send(Cmd::SendFiles {
+                    chat,
+                    paths,
+                    caption: String::new(),
+                    reply_to,
+                });
+            }
+        });
+    }
+
+    // ───────────── поиск и журнал удалённых ─────────────
+
+    fn search_item(&self, m: &MsgRow) -> SearchItem {
+        let chat_name = self.chats.get(&m.chat_id).map(|c| c.name.clone()).unwrap_or_default();
+        let who = if m.out { "Вы".to_string() } else { m.sender_name.clone() };
+        let title = if chat_name.is_empty() || chat_name == who {
+            who
+        } else if who.is_empty() {
+            chat_name
+        } else {
+            format!("{chat_name} · {who}")
+        };
+        SearchItem {
+            chat_id: ss(m.chat_id.to_string()),
+            msg_id: m.id,
+            title: ss(title),
+            text: ss(one_line(&if m.text.is_empty() { tg::preview_text(m, ChatKind::User) } else { m.text.clone() }, 300)),
+            time: ss(if m.deleted_at != 0 {
+                format!("удалено {}", fmt_short(m.deleted_at))
+            } else {
+                fmt_full(m.date)
+            }),
+            deleted: m.deleted_at != 0,
+        }
+    }
+
+    fn show_search(&self, rows: &[MsgRow]) {
+        let items: Vec<SearchItem> = rows.iter().map(|m| self.search_item(m)).collect();
+        self.app().set_search_status(ss(format!("Найдено: {}", items.len())));
+        self.search_model.set_vec(items);
+    }
+
+    fn search(&mut self, q: String) {
+        let q = q.trim().to_string();
+        if q.is_empty() {
+            self.search_model.set_vec(Vec::new());
+            self.app().set_search_status(ss(""));
+            return;
+        }
+        if self.app().get_search_all() {
+            let rows = self.store.search(None, &q, 300);
+            self.show_search(&rows);
+        } else if let Some(chat) = self.open {
+            let rows = self.store.search(Some(chat), &q, 200);
+            self.show_search(&rows);
+            self.local_search = rows;
+            self.app().set_search_status(ss("Ищем на сервере…"));
+            self.tg.send(Cmd::SearchServer { chat, query: q });
+        }
+    }
+
+    fn show_deleted_log(&self) {
+        let rows = self.store.deleted_log(1000);
+        let items: Vec<SearchItem> = rows.iter().map(|m| self.search_item(m)).collect();
+        let app = self.app();
+        app.set_deleted_items(ModelRc::new(VecModel::from(items)));
+        app.set_deleted_open(true);
+    }
+}
+
+/// Эмодзи для панели (по категориям, как в Telegram).
+const EMOJI: &[(&str, &str)] = &[
+    ("Смайлы и люди", "😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 🥲 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🫢 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😮‍💨 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 🥹 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👹 👻 👽 🤖 😺 😸 😹 😻 😼 😽 🙀 😿 😾"),
+    ("Жесты", "👋 🤚 🖐️ ✋ 🖖 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 🖕 👇 ☝️ 🫵 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🧠 👀 👁️ 👅 👄 🫦"),
+    ("Сердца", "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❤️‍🔥 ❤️‍🩹 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💯 💢 💥 💫 💦 💨 🕳️ 💬 💭 💤"),
+    ("Животные и природа", "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐢 🐍 🦖 🐙 🦑 🦀 🐠 🐬 🐳 🦈 🐊 🐘 🦒 🐈 🐕 🌵 🎄 🌲 🌴 🌱 🍀 🍁 🍄 🌷 🌹 🥀 🌺 🌸 🌼 🌻 🌞 🌝 🌚 🌙 ⭐ 🌟 ✨ ⚡ 🔥 🌈 ☀️ ⛅ ☁️ 🌧️ ⛈️ ❄️ ☃️ 💧 🌊"),
+    ("Еда", "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🍆 🥔 🥕 🌽 🌶️ 🥒 🥦 🧄 🧅 🍞 🥐 🥖 🧀 🥚 🍳 🥞 🥓 🍗 🍖 🌭 🍔 🍟 🍕 🥪 🌮 🌯 🥗 🍝 🍜 🍣 🍱 🍤 🍙 🍚 🍰 🎂 🍩 🍪 🍫 🍬 🍭 🍯 🍿 ☕ 🍵 🧃 🥤 🧋 🍺 🍻 🥂 🍷 🥃 🍸 🍹 🍾"),
+    ("Активности", "⚽ 🏀 🏈 ⚾ 🎾 🏐 🏉 🎱 🏓 🏸 🥊 🥋 ⛳ 🎣 🎽 🛹 ⛸️ 🎿 🏆 🥇 🥈 🥉 🏅 🎖️ 🎮 🕹️ 🎲 ♟️ 🎯 🎳 🎰 🧩 🎨 🎬 🎤 🎧 🎼 🎹 🥁 🎷 🎺 🎸 🎻"),
+    ("Путешествия и предметы", "🚗 🚕 🚙 🚌 🏎️ 🚓 🚑 🚒 🚚 🚜 🛵 🏍️ 🚲 ✈️ 🚀 🛸 🚁 ⛵ 🚢 🗺️ 🏠 🏡 🏢 🏰 🗽 🗼 ⛺ 🌋 🏖️ 🏝️ ⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 🖱️ 💾 📷 📸 🎥 📺 📻 ⏰ 🔋 🔌 💡 🔦 🕯️ 💸 💵 💰 💳 💎 ⚖️ 🔧 🔨 ⚙️ 🔫 💣 🔪 🛡️ 🔮 💊 💉 🧬 🦠 🧹 🛒 🎁 🎈 🎉 🎊 ✉️ 📦 📝 📌 📎 ✂️ 🔒 🔑"),
+    ("Символы", "✅ ☑️ ✔️ ❌ ❎ ➕ ➖ ➗ ✖️ ♾️ ‼️ ⁉️ ❓ ❔ ❗ ❕ 〰️ ⚠️ 🚫 ⛔ 📛 🔞 💯 🆗 🆕 🆒 🆓 🔝 🔙 🔜 ▶️ ⏸️ ⏹️ ⏺️ ⏭️ ⏮️ 🔀 🔁 🔂 🔼 🔽 ➡️ ⬅️ ⬆️ ⬇️ ↗️ ↘️ ↙️ ↖️ 🔄 🎵 🎶 💲 ©️ ®️ ™️ 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪ 🟥 🟧 🟨 🟩 🟦 🟪 ⬛ ⬜"),
+];

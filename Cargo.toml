@@ -1,0 +1,49 @@
+[package]
+name = "rustgram"
+version = "0.1.0"
+edition = "2024"
+description = "Быстрый Telegram-клиент для ПК на Rust + Slint: режим призрака, сохранение удалённых сообщений и истории правок"
+license = "GPL-3.0-only"
+build = "build.rs"
+
+[dependencies]
+# Telegram (MTProto на чистом Rust)
+grammers-client = "0.12.0"
+grammers-mtsender = "0.12.0"
+# Без libsql: сессия хранится в нашей собственной SQLite-базе (см. src/session.rs)
+grammers-session = { version = "0.12.0", default-features = false, features = ["serde"] }
+
+# UI
+slint = "1.19.1"
+
+# Асинхронность / хранилище
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
+
+# Прочее
+anyhow = "1.0.105"
+arboard = { version = "3.7.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+jiff = "1.1.0"
+log = "0.4.35"
+mimalloc = "0.1.52"
+notify-rust = "4.19.0"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = { version = "3.5.2", default-features = false, features = ["native-tls"] }
+emojis = "0.9.1"
+unicode-segmentation = "1.13.3"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Быстрая отладочная сборка: зависимости оптимизированы, свой код — нет.
+[profile.dev.package."*"]
+opt-level = 2

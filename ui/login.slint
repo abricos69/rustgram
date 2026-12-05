@@ -1,0 +1,146 @@
+// Экраны входа: api_id/api_hash → телефон → код → пароль 2FA.
+
+import { Spinner } from "std-widgets.slint";
+import { Theme, App } from "globals.slint";
+import { Field, PrimaryButton, FlatButton } from "widgets.slint";
+
+component Card inherits Rectangle {
+    width: 400px;
+    height: layout.preferred-height;
+    background: Theme.sidebar;
+    border-radius: 16px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000066;
+    layout := VerticalLayout {
+        padding: 32px;
+        spacing: 14px;
+        @children
+    }
+}
+
+component Logo inherits HorizontalLayout {
+    alignment: center;
+    Image {
+        source: @image-url("icons/app.svg");
+        width: 84px;
+        height: 84px;
+    }
+}
+
+component Title inherits Text {
+    color: Theme.text;
+    font-size: 22px;
+    font-weight: 700;
+    horizontal-alignment: center;
+}
+
+component Hint inherits Text {
+    color: Theme.text-dim;
+    font-size: 14px;
+    wrap: word-wrap;
+    horizontal-alignment: center;
+}
+
+export component LoginScreen inherits Rectangle {
+    background: transparent;
+
+    if App.screen == "connecting": VerticalLayout {
+        alignment: center;
+        spacing: 16px;
+        Logo { }
+        HorizontalLayout {
+            alignment: center;
+            Spinner {
+                indeterminate: true;
+                width: 32px;
+                height: 32px;
+            }
+        }
+        Hint { text: App.connection != "" ? App.connection : "Подключение к Telegram…"; }
+    }
+
+    if App.screen == "api": Card {
+        Logo { }
+        Title { text: "Rustgram"; }
+        Hint {
+            text: "Для работы стороннего клиента нужны ваши личные api_id и api_hash. Получить их можно бесплатно на my.telegram.org → Development Tools.";
+        }
+        FlatButton {
+            text: "Открыть my.telegram.org";
+            clicked => { App.open-link("https://my.telegram.org/apps"); }
+        }
+        api-id := Field {
+            placeholder: "api_id (число)";
+            input-type: InputType.number;
+            accepted => { api-hash.focus-input(); }
+        }
+        api-hash := Field {
+            placeholder: "api_hash";
+            accepted => { App.submit-api(api-id.text, api-hash.text); }
+        }
+        PrimaryButton {
+            text: "Продолжить";
+            enabled: api-id.text != "" && api-hash.text != "";
+            clicked => { App.submit-api(api-id.text, api-hash.text); }
+        }
+        Hint {
+            font-size: 12px;
+            text: "Ключи хранятся только на этом компьютере, в папке data рядом с программой.";
+        }
+    }
+
+    if App.screen == "phone": Card {
+        Logo { }
+        Title { text: "Вход в Telegram"; }
+        Hint { text: "Введите номер телефона в международном формате."; }
+        phone := Field {
+            placeholder: "+7 999 123-45-67";
+            input-type: InputType.text;
+            accepted => { if self.text != "" && !App.busy { App.submit-phone(self.text); } }
+            init => { self.focus-input(); }
+        }
+        PrimaryButton {
+            text: App.busy ? "Отправка кода…" : "Получить код";
+            enabled: phone.text != "" && !App.busy;
+            clicked => { App.submit-phone(phone.text); }
+        }
+    }
+
+    if App.screen == "code": Card {
+        Logo { }
+        Title { text: App.phone-shown; }
+        Hint { text: "Мы отправили код в Telegram на другом вашем устройстве (или по SMS)."; }
+        code := Field {
+            placeholder: "Код";
+            input-type: InputType.number;
+            accepted => { if self.text != "" && !App.busy { App.submit-code(self.text); } }
+            init => { self.focus-input(); }
+        }
+        PrimaryButton {
+            text: App.busy ? "Проверка…" : "Войти";
+            enabled: code.text != "" && !App.busy;
+            clicked => { App.submit-code(code.text); }
+        }
+        FlatButton {
+            text: "Изменить номер";
+            clicked => { App.back-to-phone(); }
+        }
+    }
+
+    if App.screen == "password": Card {
+        Logo { }
+        Title { text: "Облачный пароль"; }
+        Hint { text: App.password-hint != "" ? "Подсказка: " + App.password-hint : "На аккаунте включена двухэтапная аутентификация."; }
+        pw := Field {
+            placeholder: "Пароль";
+            input-type: InputType.password;
+            accepted => { if self.text != "" && !App.busy { App.submit-password(self.text); } }
+            init => { self.focus-input(); }
+        }
+        PrimaryButton {
+            text: App.busy ? "Проверка…" : "Войти";
+            enabled: pw.text != "" && !App.busy;
+            clicked => { App.submit-password(pw.text); }
+        }
+    }
+}

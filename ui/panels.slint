@@ -1,0 +1,636 @@
+// Панели в стиле Telegram Web: настройки (в левой панели), профиль и
+// эмодзи/стикеры/GIF (справа), просмотр фото (поверх окна).
+
+import { ListView } from "std-widgets.slint";
+import { Theme, App, EmojiRow, EmojiCell, PickRow, PickCell } from "globals.slint";
+import { IconButton, Avatar, ToggleRow, InfoRow, Card, IconSquare } from "widgets.slint";
+
+component PanelHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <bool> back;
+    callback close();
+    padding: 10px;
+    padding-bottom: 4px;
+    spacing: 10px;
+    height: 62px;
+    IconButton {
+        icon: root.back ? @image-url("icons/tg/left.svg") : @image-url("icons/tg/close.svg");
+        width: 42px;
+        height: 42px;
+        icon-size: 24px;
+        tint: Theme.text;
+        clicked => { root.close(); }
+    }
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: 19px;
+        font-weight: 700;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+}
+
+component SectionLabel inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> color: Theme.text-dim;
+    padding-left: 18px;
+    padding-top: 14px;
+    padding-bottom: 6px;
+    Text {
+        text: root.text;
+        color: root.color;
+        font-size: 14px;
+        font-weight: 600;
+    }
+}
+
+/// Большая аватарка + имя + подпись по центру.
+component ProfileHead inherits VerticalLayout {
+    in property <string> name;
+    in property <string> status;
+    in property <string> initials;
+    in property <color> tone;
+    in property <image> photo;
+    in property <bool> has-photo;
+    in property <bool> status-accent;
+    padding-top: 8px;
+    padding-bottom: 14px;
+    spacing: 6px;
+    HorizontalLayout {
+        alignment: center;
+        Avatar {
+            size: 118px;
+            initials: root.initials;
+            tone: root.tone;
+            photo: root.photo;
+            has-photo: root.has-photo;
+        }
+    }
+    Text {
+        text: root.name;
+        color: Theme.text;
+        font-size: 20px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    Text {
+        text: root.status;
+        color: root.status-accent ? Theme.accent : Theme.text-dim;
+        font-size: 14px;
+        horizontal-alignment: center;
+    }
+}
+
+// ═══════════════════════════ настройки ═══════════════════════════
+
+export component SettingsView inherits Rectangle {
+    // Темнее основной панели — карточки на нём читаются, как в Telegram Web.
+    background: #141416;
+    VerticalLayout {
+        PanelHeader {
+            title: "Настройки";
+            back: true;
+            close => { App.settings-open = false; }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: content.preferred-height;
+            content := VerticalLayout {
+                width: parent.width;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 16px;
+                spacing: 8px;
+
+                ProfileHead {
+                    name: App.me-name;
+                    status: App.ghost ? "режим призрака 👻" : "в сети";
+                    status-accent: true;
+                    initials: App.me-initials;
+                    tone: #8774e1;
+                    photo: App.me-avatar;
+                    has-photo: App.me-has-avatar;
+                }
+
+                if App.me-phone != "" || App.me-username != "": Card {
+                    if App.me-phone != "": InfoRow {
+                        icon: @image-url("icons/tg/phone.svg");
+                        icon-bg: #4caf50;
+                        title: App.me-phone;
+                        subtitle: "Телефон";
+                        clickable: false;
+                    }
+                    if App.me-username != "": InfoRow {
+                        icon: @image-url("icons/tg/mention.svg");
+                        icon-bg: #3e9ae8;
+                        title: App.me-username;
+                        subtitle: "Имя пользователя";
+                        clickable: false;
+                    }
+                }
+
+                SectionLabel { text: "Режим призрака"; color: Theme.ghost; }
+                Card {
+                    ToggleRow {
+                        title: "Режим призрака";
+                        subtitle: "Главный переключатель. Есть и в меню трея.";
+                        icon: @image-url("icons/ghost.svg");
+                        has-icon: true;
+                        icon-bg: #2bb39b;
+                        accent: Theme.ghost;
+                        checked <=> App.ghost;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Не отправлять «прочитано»";
+                        subtitle: "Прочитать вручную — кнопкой в шапке чата.";
+                        icon: @image-url("icons/tg/eyecross.svg");
+                        has-icon: true;
+                        icon-bg: #3e9ae8;
+                        accent: Theme.ghost;
+                        enabled: App.ghost;
+                        checked <=> App.ghost-no-read;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Не показывать «в сети»";
+                        subtitle: "После любого действия — сразу «не в сети».";
+                        icon: @image-url("icons/tg/online.svg");
+                        has-icon: true;
+                        icon-bg: #4caf50;
+                        accent: Theme.ghost;
+                        enabled: App.ghost;
+                        checked <=> App.ghost-no-online;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Не отправлять «печатает…»";
+                        icon: @image-url("icons/tg/edit.svg");
+                        has-icon: true;
+                        icon-bg: #f59a2f;
+                        accent: Theme.ghost;
+                        enabled: App.ghost;
+                        checked <=> App.ghost-no-typing;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Читать чат, когда я отвечаю";
+                        icon: @image-url("icons/tg/readchats.svg");
+                        has-icon: true;
+                        icon-bg: #8774e1;
+                        accent: Theme.ghost;
+                        enabled: App.ghost;
+                        checked <=> App.ghost-read-on-send;
+                        toggled => { App.settings-changed(); }
+                    }
+                }
+
+                SectionLabel { text: "Сохранение"; }
+                Card {
+                    ToggleRow {
+                        title: "Сохранять удалённые сообщения";
+                        subtitle: "Остаются в чате с красноватой пометкой.";
+                        icon: @image-url("icons/tg/delete.svg");
+                        has-icon: true;
+                        icon-bg: #f0524f;
+                        checked <=> App.save-deleted;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Показывать удалённые в чатах";
+                        icon: @image-url("icons/tg/eye.svg");
+                        has-icon: true;
+                        icon-bg: #3e9ae8;
+                        enabled: App.save-deleted;
+                        checked <=> App.show-deleted;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Сохранять историю изменений";
+                        icon: @image-url("icons/tg/recent.svg");
+                        has-icon: true;
+                        icon-bg: #8774e1;
+                        checked <=> App.save-edits;
+                        toggled => { App.settings-changed(); }
+                    }
+                    ToggleRow {
+                        title: "Загружать фото автоматически";
+                        icon: @image-url("icons/tg/image.svg");
+                        has-icon: true;
+                        icon-bg: #4caf50;
+                        checked <=> App.auto-photos;
+                        toggled => { App.settings-changed(); }
+                    }
+                }
+
+                SectionLabel { text: "Данные"; }
+                Card {
+                    InfoRow {
+                        icon: @image-url("icons/tg/data.svg");
+                        icon-bg: #607d8b;
+                        title: "Локальная база";
+                        subtitle: App.stats;
+                        clickable: false;
+                    }
+                    InfoRow {
+                        icon: @image-url("icons/tg/delete.svg");
+                        icon-bg: #f0524f;
+                        title: "Журнал удалённых сообщений";
+                        clicked => { App.show-deleted-log(); }
+                    }
+                    InfoRow {
+                        icon: @image-url("icons/tg/recent.svg");
+                        icon-bg: #3e9ae8;
+                        title: "Обновить список чатов";
+                        clicked => { App.refresh(); }
+                    }
+                    InfoRow {
+                        icon: @image-url("icons/tg/logout.svg");
+                        icon-bg: #f0524f;
+                        title: "Выйти из аккаунта";
+                        title-color: Theme.danger;
+                        clicked => {
+                            App.settings-open = false;
+                            App.logout();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 6px;
+                    Text {
+                        text: App.data-path;
+                        color: Theme.text-dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════ профиль ═══════════════════════════
+
+export component ProfilePanel inherits Rectangle {
+    background: #141416f5;
+    border-radius: Theme.panel-radius;
+    clip: true;
+    VerticalLayout {
+        PanelHeader {
+            title: "Информация";
+            close => { App.profile-open = false; }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: content.preferred-height;
+            content := VerticalLayout {
+                width: parent.width;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 16px;
+                spacing: 8px;
+                ProfileHead {
+                    name: App.open-name;
+                    status: App.profile-members != "" ? App.profile-members : App.open-status;
+                    status-accent: App.open-status-active;
+                    initials: App.open-initials;
+                    tone: App.open-color;
+                    photo: App.open-avatar;
+                    has-photo: App.open-has-avatar;
+                }
+                Card {
+                    if App.profile-phone != "": InfoRow {
+                        icon: @image-url("icons/tg/phone.svg");
+                        icon-bg: #4caf50;
+                        title: App.profile-phone;
+                        subtitle: "Телефон";
+                        clickable: false;
+                    }
+                    if App.profile-username != "": InfoRow {
+                        icon: @image-url("icons/tg/mention.svg");
+                        icon-bg: #3e9ae8;
+                        title: App.profile-username;
+                        subtitle: "Имя пользователя";
+                        clickable: false;
+                    }
+                    if App.profile-about != "": InfoRow {
+                        icon: @image-url("icons/tg/info.svg");
+                        icon-bg: #8774e1;
+                        title: App.profile-about;
+                        subtitle: "О себе";
+                        clickable: false;
+                    }
+                    ToggleRow {
+                        title: "Уведомления";
+                        icon: @image-url("icons/tg/bell_filled.svg");
+                        has-icon: true;
+                        icon-bg: #f0524f;
+                        checked: !App.profile-muted;
+                        toggled => { App.toggle-mute(); }
+                    }
+                }
+                Card {
+                    InfoRow {
+                        icon: @image-url("icons/tg/clouddownload.svg");
+                        icon-bg: #3e9ae8;
+                        title: App.syncing ? "Остановить загрузку истории" : "Загрузить всю историю";
+                        subtitle: App.sync-status;
+                        clicked => { App.sync-history(); }
+                    }
+                    InfoRow {
+                        icon: @image-url("icons/tg/search.svg");
+                        icon-bg: #8774e1;
+                        title: "Поиск по чату";
+                        clicked => {
+                            App.profile-open = false;
+                            App.search-open = true;
+                        }
+                    }
+                    if App.open-unread > 0: InfoRow {
+                        icon: @image-url("icons/tg/readchats.svg");
+                        icon-bg: #2bb39b;
+                        title: "Отметить прочитанным";
+                        clicked => { App.mark-read(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════ эмодзи / стикеры / GIF ═══════════════════════════
+
+component PickerTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 34px;
+    horizontal-stretch: 1;
+    border-radius: 17px;
+    background: root.active ? Theme.selected.with-alpha(0.25) : ta.has-hover ? #ffffff0d : transparent;
+    Text {
+        text: root.text;
+        color: root.active ? Theme.accent : Theme.text-dim;
+        font-size: 14px;
+        font-weight: 600;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component EmojiCellView inherits Rectangle {
+    in property <EmojiCell> cell;
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: ta.has-hover ? #ffffff14 : transparent;
+    // Картинка эмодзи как в Telegram; пока не загрузилась — системный глиф.
+    if root.cell.loaded: Image {
+        source: root.cell.img;
+        width: 30px;
+        height: 30px;
+    }
+    if !root.cell.loaded: Text {
+        text: root.cell.e;
+        font-size: 24px;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { App.insert-emoji(root.cell.e); }
+    }
+}
+
+component PickCellView inherits Rectangle {
+    in property <PickCell> cell;
+    in property <bool> gif;
+    border-radius: 12px;
+    clip: true;
+    background: ta.has-hover ? #ffffff14 : root.gif ? #ffffff08 : transparent;
+    if root.cell.loaded: Image {
+        source: root.cell.img;
+        width: root.gif ? parent.width : parent.width - 8px;
+        height: root.gif ? parent.height : parent.height - 8px;
+        image-fit: root.gif ? cover : contain;
+    }
+    if !root.cell.loaded: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #ffffff14;
+    }
+    if root.gif: Rectangle {
+        x: 6px;
+        y: 6px;
+        width: 34px;
+        height: 18px;
+        border-radius: 9px;
+        background: #00000080;
+        Text {
+            text: "GIF";
+            color: white;
+            font-size: 10px;
+            font-weight: 700;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { App.send-pick(root.cell.idx); }
+    }
+}
+
+export component PickerPanel inherits Rectangle {
+    background: Theme.sidebar.with-alpha(0.96);
+    border-radius: Theme.panel-radius;
+    clip: true;
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 10px;
+            padding-bottom: 6px;
+            spacing: 4px;
+            PickerTab {
+                text: "Эмодзи";
+                active: App.picker-tab == 0;
+                clicked => { App.picker-tab = 0; }
+            }
+            PickerTab {
+                text: "Стикеры";
+                active: App.picker-tab == 1;
+                clicked => { App.picker-tab = 1; }
+            }
+            PickerTab {
+                text: "GIF";
+                active: App.picker-tab == 2;
+                clicked => { App.picker-tab = 2; }
+            }
+            IconButton {
+                icon: @image-url("icons/tg/close.svg");
+                width: 34px;
+                height: 34px;
+                icon-size: 20px;
+                clicked => { App.picker-open = false; }
+            }
+        }
+
+        if App.picker-tab == 0: ListView {
+            vertical-stretch: 1;
+            for row in App.emoji-rows: VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                if row.title != "": HorizontalLayout {
+                    padding-left: 6px;
+                    padding-top: 10px;
+                    padding-bottom: 4px;
+                    Text {
+                        text: row.title;
+                        color: Theme.text-dim;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    for c in row.items: EmojiCellView { cell: c; }
+                }
+            }
+        }
+
+        if App.picker-tab != 0 && App.picker-loading: VerticalLayout {
+            alignment: center;
+            Text {
+                text: "Загрузка стикеров…";
+                color: Theme.text-dim;
+                horizontal-alignment: center;
+            }
+        }
+
+        if App.picker-tab == 1: ListView {
+            vertical-stretch: 1;
+            for row in App.sticker-rows: VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                if row.title != "": HorizontalLayout {
+                    padding-left: 6px;
+                    padding-top: 10px;
+                    padding-bottom: 4px;
+                    Text {
+                        text: row.title;
+                        color: Theme.text-dim;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    for c in row.items: PickCellView {
+                        cell: c;
+                        width: 76px;
+                        height: 76px;
+                    }
+                }
+            }
+        }
+
+        if App.picker-tab == 2: ListView {
+            vertical-stretch: 1;
+            for row in App.gif-rows: HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 4px;
+                spacing: 4px;
+                for c in row.items: PickCellView {
+                    cell: c;
+                    gif: true;
+                    width: 156px;
+                    height: 112px;
+                }
+            }
+        }
+    }
+}
+
+// ═══════════════════════════ просмотр фото ═══════════════════════════
+
+export component PhotoViewer inherits Rectangle {
+    background: #000000e8;
+    TouchArea {
+        clicked => { App.viewer-open = false; }
+    }
+    if App.viewer-loaded: Image {
+        source: App.viewer-image;
+        width: parent.width - 80px;
+        height: parent.height - 140px;
+        image-fit: contain;
+    }
+    if !App.viewer-loaded: Text {
+        text: "Загрузка…";
+        color: Theme.text-dim;
+    }
+    HorizontalLayout {
+        y: 0;
+        height: 64px;
+        padding-left: 20px;
+        padding-right: 12px;
+        spacing: 6px;
+        Text {
+            text: App.viewer-title;
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: @image-url("icons/tg/forward.svg");
+                width: 44px;
+                height: 44px;
+                icon-size: 24px;
+                tint: #ffffffcc;
+                clicked => { App.viewer-forward(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: @image-url("icons/tg/download.svg");
+                width: 44px;
+                height: 44px;
+                icon-size: 24px;
+                tint: #ffffffcc;
+                clicked => { App.viewer-download(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: @image-url("icons/tg/newtab.svg");
+                width: 44px;
+                height: 44px;
+                icon-size: 24px;
+                tint: #ffffffcc;
+                clicked => { App.viewer-external(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: @image-url("icons/tg/close.svg");
+                width: 44px;
+                height: 44px;
+                icon-size: 24px;
+                tint: #ffffffcc;
+                clicked => { App.viewer-open = false; }
+            }
+        }
+    }
+}

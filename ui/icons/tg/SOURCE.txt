@@ -1,0 +1,2 @@
+Icons from Telegram Web K (https://github.com/morethanwords/tweb, assets/icons),
+licensed under GNU GPL v3. Copyright (c) the Telegram Web K authors.

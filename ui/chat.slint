@@ -1,0 +1,1021 @@
+// Правая часть: шапка чата, лента сообщений, поле ввода.
+// Шапка и поле ввода — плавающие «капсулы» поверх фона с точками.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, App, MessageItem, Seg } from "globals.slint";
+import { IconButton, Avatar } from "widgets.slint";
+
+component MediaRow inherits Rectangle {
+    in property <MessageItem> m;
+    height: 50px;
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 46px;
+            height: 46px;
+            border-radius: 23px;
+            background: root.m.out ? #ffffff33 : Theme.accent-strong;
+            Image {
+                width: 24px;
+                colorize: white;
+                source: root.m.downloaded ? @image-url("icons/tg/document.svg")
+                    : root.m.media-kind == 5 ? @image-url("icons/tg/microphone_filled.svg")
+                    : root.m.media-kind == 6 ? @image-url("icons/tg/music_filled.svg")
+                    : root.m.media-kind == 2 || root.m.media-kind == 7 ? @image-url("icons/tg/play_filled.svg")
+                    : root.m.media-kind == 1 ? @image-url("icons/tg/image.svg")
+                    : @image-url("icons/tg/download.svg");
+            }
+            if root.m.downloading: Rectangle {
+                border-radius: 23px;
+                background: #00000066;
+                Text {
+                    text: "…";
+                    color: white;
+                    font-size: 18px;
+                }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.m.downloaded {
+                        App.open-file(root.m.id);
+                    } else if !root.m.downloading {
+                        if root.m.media-kind == 1 || root.m.media-kind == 4 {
+                            App.load-image(root.m.id);
+                        } else {
+                            App.download(root.m.id);
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.m.media-title;
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.m.downloading ? "Загрузка…" : root.m.downloaded ? root.m.media-sub + " · открыть" : root.m.media-sub;
+                color: root.m.out ? Theme.text-dim-out : Theme.text-dim;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+/// Слово или эмодзи-картинка внутри текста сообщения.
+component SegView inherits HorizontalLayout {
+    in property <Seg> seg;
+    if root.seg.emoji && root.seg.loaded: VerticalLayout {
+        alignment: center;
+        Image {
+            source: root.seg.img;
+            width: 20px;
+            height: 20px;
+        }
+    }
+    if !(root.seg.emoji && root.seg.loaded): Text {
+        text: root.seg.text;
+        color: Theme.text;
+        font-size: 15px;
+    }
+}
+
+/// Текст сообщения: обычный или с эмодзи-картинками как в Telegram.
+component RichText inherits VerticalLayout {
+    in property <MessageItem> m;
+    in property <bool> wrap: true;
+    if !root.m.rich: Text {
+        text: root.m.text;
+        color: Theme.text;
+        font-size: 15px;
+        wrap: root.wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
+        vertical-alignment: center;
+    }
+    // Короткое сообщение — в одну строку.
+    if root.m.rich && !root.wrap: VerticalLayout {
+        for line in root.m.lines: HorizontalLayout {
+            alignment: start;
+            for s in line.segs: SegView { seg: s; }
+        }
+    }
+    // Длинное — с переносами по словам.
+    if root.m.rich && root.wrap: VerticalLayout {
+        for line in root.m.lines: FlexboxLayout {
+            preferred-width: line.w;
+            spacing-vertical: 2px;
+            cross-axis-alignment: center;
+            for s in line.segs: SegView { seg: s; }
+        }
+    }
+}
+
+component JumboEmoji inherits HorizontalLayout {
+    in property <Seg> seg;
+    if root.seg.loaded: Image {
+        source: root.seg.img;
+        width: 72px;
+        height: 72px;
+    }
+    if !root.seg.loaded: Text {
+        text: root.seg.text;
+        font-size: 56px;
+    }
+}
+
+/// Время + галочки (+ пометки «удалено» / «изм.»).
+component Meta inherits HorizontalLayout {
+    in property <MessageItem> m;
+    in property <bool> on-image;
+    alignment: end;
+    spacing: 4px;
+    private property <color> dim: root.on-image ? #ffffffe6 : root.m.out ? Theme.text-dim-out : Theme.text-dim;
+
+    // Удалённое сообщение: только иконка корзины (время удаления — в меню).
+    if root.m.deleted: VerticalLayout {
+        alignment: center;
+        Image {
+            source: @image-url("icons/tg/delete.svg");
+            width: 14px;
+            colorize: root.m.out ? #ffffffd9 : #ff9494;
+        }
+    }
+    if root.m.edits > 0: Rectangle {
+        border-radius: 7px;
+        background: edits-ta.has-hover ? #ffffff26 : #ffffff14;
+        HorizontalLayout {
+            padding-left: 5px;
+            padding-right: 6px;
+            spacing: 3px;
+            Image {
+                source: @image-url("icons/tg/recent.svg");
+                width: 12px;
+                colorize: root.m.out ? #ffffff : Theme.accent;
+            }
+            Text {
+                text: "изм. \{root.m.edits}";
+                color: root.m.out ? #ffffff : Theme.accent;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+        edits-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.show-versions(root.m.id); }
+        }
+    }
+    if root.m.edited && root.m.edits == 0: Text {
+        text: "изм.";
+        color: root.dim;
+        font-size: 11px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.m.time;
+        color: root.dim;
+        font-size: 11.5px;
+        vertical-alignment: center;
+    }
+    if root.m.out: VerticalLayout {
+        alignment: center;
+        Image {
+            source: root.m.read ? @image-url("icons/tg/2checks.svg") : @image-url("icons/tg/1check.svg");
+            width: root.m.read ? 16px : 12px;
+            colorize: root.on-image ? #ffffff : root.m.out ? #ffffff : Theme.accent;
+        }
+    }
+}
+
+component Bubble inherits VerticalLayout {
+    in property <MessageItem> m;
+    in property <length> bubble-max;
+    in property <bool> first;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: root.m.cont ? 1px : 5px;
+    padding-bottom: 1px;
+    spacing: 4px;
+
+    // Картинка без подписи: время рисуется прямо на фото.
+    private property <bool> img-only: root.m.has-image && root.m.text == "" && root.m.reply-id == 0 && root.m.fwd == "" && !root.m.show-sender;
+    // Стикер без «пузыря».
+    private property <bool> bare: (root.img-only && root.m.media-kind == 4 && !root.m.deleted) || root.m.jumbo;
+
+    if root.first: HorizontalLayout {
+        alignment: center;
+        padding-top: 12px;
+        padding-bottom: 4px;
+        Rectangle {
+            background: Theme.day-pill;
+            border-radius: 12px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: "Начало истории";
+                    color: Theme.text-dim;
+                    font-size: 12.5px;
+                }
+            }
+        }
+    }
+
+    if root.m.day != "": HorizontalLayout {
+        alignment: center;
+        padding-top: 10px;
+        padding-bottom: 6px;
+        Rectangle {
+            background: Theme.day-pill;
+            border-radius: 12px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: root.m.day;
+                    color: white;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+            }
+        }
+    }
+
+    if root.m.service: HorizontalLayout {
+        alignment: center;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        Rectangle {
+            background: root.m.deleted ? Theme.danger-bg : Theme.day-pill;
+            border-radius: 12px;
+            max-width: root.bubble-max;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: root.m.text;
+                    color: #e6e6eb;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    if !root.m.service: HorizontalLayout {
+        alignment: root.m.out ? end : start;
+        bubble := Rectangle {
+            max-width: root.bubble-max;
+            min-width: root.m.compact ? 0px : 70px;
+            border-radius: 16px;
+            border-top-left-radius: !root.m.out && root.m.cont ? 6px : 16px;
+            border-top-right-radius: root.m.out && root.m.cont ? 6px : 16px;
+            background: root.bare ? transparent
+                : root.m.highlight ? #5d4fb0
+                : root.m.deleted ? (root.m.out ? #8e4a78 : #3e2329)
+                : root.m.out ? Theme.bubble-out : Theme.bubble-in;
+            clip: root.img-only;
+            animate background { duration: 400ms; }
+
+            ContextMenuArea {
+                Menu {
+                    MenuItem {
+                        title: "Ответить";
+                        icon: @image-url("icons/tg/reply.svg");
+                        enabled: !App.open-read-only;
+                        activated => { App.reply(root.m.id); }
+                    }
+                    MenuItem {
+                        title: "Копировать текст";
+                        icon: @image-url("icons/tg/copy.svg");
+                        activated => { App.copy-text(root.m.id); }
+                    }
+                    MenuItem {
+                        title: "Переслать";
+                        icon: @image-url("icons/tg/forward.svg");
+                        activated => { App.forward(root.m.id); }
+                    }
+                    if root.m.media-kind != 0 && root.m.media-kind != 8 && root.m.media-kind != 9: MenuItem {
+                        title: root.m.downloaded ? "Открыть файл" : "Скачать";
+                        icon: @image-url("icons/tg/download.svg");
+                        activated => {
+                            if root.m.downloaded {
+                                App.open-file(root.m.id);
+                            } else {
+                                App.download(root.m.id);
+                            }
+                        }
+                    }
+                    if root.m.edits > 0: MenuItem {
+                        title: "История изменений (\{root.m.edits})";
+                        icon: @image-url("icons/tg/recent.svg");
+                        activated => { App.show-versions(root.m.id); }
+                    }
+                    if root.m.out && !root.m.deleted: MenuItem {
+                        title: "Изменить";
+                        icon: @image-url("icons/tg/edit.svg");
+                        activated => { App.edit(root.m.id); }
+                    }
+                    MenuSeparator { }
+                    if !root.m.deleted: MenuItem {
+                        title: "Удалить у всех";
+                        icon: @image-url("icons/tg/delete.svg");
+                        activated => { App.delete(root.m.id, true); }
+                    }
+                    MenuItem {
+                        title: root.m.deleted ? "Убрать из сохранённых" : "Удалить у себя";
+                        icon: @image-url("icons/tg/delete.svg");
+                        activated => { App.delete(root.m.id, false); }
+                    }
+                    if root.m.deleted: MenuSeparator { }
+                    if root.m.deleted: MenuItem {
+                        title: "Удалено " + root.m.deleted-time;
+                        enabled: false;
+                    }
+                }
+
+                // Один layout-контейнер: через условные `if` размеры не передаются.
+                VerticalLayout {
+                // ── короткое сообщение: текст и время в одну строку
+                if root.m.compact: HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 9px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 10px;
+                    RichText {
+                        m: root.m;
+                        wrap: false;
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        padding-bottom: -1px;
+                        Meta { m: root.m; }
+                    }
+                }
+
+                // ── только эмодзи: крупно, без «пузыря», как в Telegram
+                if root.m.jumbo: VerticalLayout {
+                    spacing: 2px;
+                    HorizontalLayout {
+                        alignment: root.m.out ? end : start;
+                        spacing: 4px;
+                        for s in root.m.lines[0].segs: JumboEmoji { seg: s; }
+                    }
+                    HorizontalLayout {
+                        alignment: root.m.out ? end : start;
+                        Rectangle {
+                            width: jumbo-meta.preferred-width + 14px;
+                            height: 22px;
+                            border-radius: 11px;
+                            background: Theme.day-pill;
+                            jumbo-meta := Meta {
+                                x: 7px;
+                                width: self.preferred-width;
+                                height: parent.height;
+                                m: root.m;
+                                on-image: true;
+                            }
+                        }
+                    }
+                }
+
+                // ── картинка/стикер без подписи: время поверх
+                if !root.m.compact && !root.m.jumbo && root.img-only: Rectangle {
+                    width: root.m.img-w;
+                    height: root.m.img-h;
+                    background: root.bare ? transparent : #00000030;
+                    if root.m.image-loaded: Image {
+                        source: root.m.image;
+                        width: parent.width;
+                        height: parent.height;
+                        image-fit: root.m.media-kind == 4 ? contain : cover;
+                    }
+                    if !root.m.image-loaded: Image {
+                        source: @image-url("icons/tg/image.svg");
+                        width: 40px;
+                        colorize: #ffffff40;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if root.m.image-loaded {
+                                App.open-file(root.m.id);
+                            } else {
+                                App.load-image(root.m.id);
+                            }
+                        }
+                    }
+                    Rectangle {
+                        x: parent.width - self.width - 6px;
+                        y: parent.height - self.height - 6px;
+                        width: meta-layout.preferred-width + 14px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: #00000073;
+                        meta-layout := Meta {
+                            x: 7px;
+                            width: self.preferred-width;
+                            height: parent.height;
+                            m: root.m;
+                            on-image: true;
+                        }
+                    }
+                }
+
+                // ── обычное сообщение
+                if !root.m.compact && !root.m.jumbo && !root.img-only: VerticalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    padding-top: 7px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+
+                    if root.m.show-sender: Text {
+                        text: root.m.sender;
+                        color: root.m.sender-color;
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+
+                    if root.m.fwd != "": HorizontalLayout {
+                        spacing: 5px;
+                        Image {
+                            source: @image-url("icons/tg/forward.svg");
+                            width: 14px;
+                            colorize: root.m.out ? #ffffff : Theme.accent;
+                        }
+                        Text {
+                            text: "Переслано от " + root.m.fwd;
+                            color: root.m.out ? #ffffff : Theme.accent;
+                            font-size: 13px;
+                            overflow: elide;
+                        }
+                    }
+
+                    if root.m.reply-id != 0: Rectangle {
+                        border-radius: 8px;
+                        background: root.m.out ? #ffffff26 : Theme.accent-strong.with-alpha(0.16);
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-right: 10px;
+                            Rectangle {
+                                width: 3px;
+                                border-top-left-radius: 8px;
+                                border-bottom-left-radius: 8px;
+                                background: root.m.out ? #ffffff : Theme.accent;
+                            }
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                Text {
+                                    text: root.m.reply-name;
+                                    color: root.m.out ? #ffffff : Theme.accent;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.m.reply-text;
+                                    color: root.m.out ? #ffffffd0 : #d0d0d6;
+                                    font-size: 13px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { App.goto-message(root.m.reply-id); }
+                        }
+                    }
+
+                    if root.m.has-image: Rectangle {
+                        width: root.m.img-w;
+                        height: root.m.img-h;
+                        border-radius: 12px;
+                        clip: true;
+                        background: root.m.media-kind == 4 ? transparent : #00000030;
+                        if root.m.image-loaded: Image {
+                            source: root.m.image;
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: root.m.media-kind == 4 ? contain : cover;
+                        }
+                        if !root.m.image-loaded: Image {
+                            source: @image-url("icons/tg/image.svg");
+                            width: 40px;
+                            colorize: #ffffff40;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if root.m.image-loaded {
+                                    App.open-file(root.m.id);
+                                } else {
+                                    App.load-image(root.m.id);
+                                }
+                            }
+                        }
+                    }
+
+                    if root.m.media-kind == 9: Text {
+                        text: root.m.media-title;
+                        font-size: 64px;
+                        horizontal-alignment: center;
+                    }
+
+                    if !root.m.has-image && root.m.media-kind != 0 && root.m.media-kind != 8 && root.m.media-kind != 9 && root.m.media-kind != 10: MediaRow {
+                        m: root.m;
+                    }
+
+                    // Звонок: иконка трубки, заголовок и время/длительность.
+                    if root.m.media-kind == 10: HorizontalLayout {
+                        spacing: 12px;
+                        padding-right: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/tg/phone.svg");
+                                width: 26px;
+                                colorize: root.m.out ? #ffffff : Theme.accent;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: root.m.media-title;
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.m.media-sub;
+                                color: root.m.downloading ? Theme.danger : root.m.out ? Theme.text-dim-out : Theme.text-dim;
+                                font-size: 13px;
+                            }
+                        }
+                    }
+
+                    if root.m.media-kind == 8: Text {
+                        text: root.m.media-title;
+                        color: Theme.text;
+                        font-size: 14.5px;
+                        wrap: word-wrap;
+                    }
+
+                    if root.m.text != "": RichText { m: root.m; }
+
+                    Meta { m: root.m; }
+                }
+                }
+            }
+        }
+    }
+}
+
+component Header inherits Rectangle {
+    height: 60px;
+    background: Theme.surface.with-alpha(0.96);
+    border-radius: Theme.panel-radius;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000059;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Avatar {
+                size: 42px;
+                initials: App.open-initials;
+                tone: App.open-color;
+                photo: App.open-avatar;
+                has-photo: App.open-has-avatar;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            // Клик по имени открывает профиль справа.
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { App.open-profile(); }
+            }
+            Text {
+                text: App.open-name;
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: App.sync-status != "" ? App.sync-status : App.open-status;
+                color: App.sync-status != "" || App.open-status-active ? Theme.accent : Theme.text-dim;
+                font-size: 13px;
+                overflow: elide;
+            }
+        }
+        if App.open-unread > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 34px;
+                width: read-layout.preferred-width;
+                border-radius: 17px;
+                background: read-ta.has-hover ? Theme.ghost.with-alpha(0.28) : Theme.ghost.with-alpha(0.16);
+                read-layout := HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 14px;
+                    spacing: 6px;
+                    Image {
+                        source: @image-url("icons/tg/readchats.svg");
+                        width: 18px;
+                        colorize: Theme.ghost;
+                    }
+                    Text {
+                        text: "Прочитать (\{App.open-unread})";
+                        color: Theme.ghost;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                read-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { App.mark-read(); }
+                }
+            }
+        }
+        // Скачать всю переписку в локальную базу (повторное нажатие — остановить).
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: App.syncing ? @image-url("icons/tg/close.svg") : @image-url("icons/tg/clouddownload.svg");
+                width: 42px;
+                height: 42px;
+                icon-size: 24px;
+                tint: App.syncing ? Theme.accent : Theme.text-dim;
+                clicked => { App.sync-history(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: @image-url("icons/tg/search.svg");
+                width: 42px;
+                height: 42px;
+                icon-size: 24px;
+                tint: App.search-open ? Theme.accent : Theme.text-dim;
+                clicked => {
+                    App.picker-open = false;
+                    App.profile-open = false;
+                    App.search-open = !App.search-open;
+                }
+            }
+        }
+    }
+}
+
+component Composer inherits HorizontalLayout {
+    spacing: 8px;
+    property <int> focus-req: App.focus-request;
+    changed focus-req => { input.focus(); }
+
+    function send-now() {
+        if input.text != "" {
+            App.send(input.text);
+        }
+    }
+
+    pill := Rectangle {
+        horizontal-stretch: 1;
+        background: Theme.surface.with-alpha(0.97);
+        border-radius: 26px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000059;
+        height: max(52px, pill-layout.preferred-height);
+
+        pill-layout := VerticalLayout {
+            if App.reply-id != 0 || App.edit-id != 0: HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 6px;
+                padding-top: 6px;
+                spacing: 10px;
+                height: 46px;
+                Image {
+                    source: App.edit-id != 0 ? @image-url("icons/tg/edit.svg") : @image-url("icons/tg/reply.svg");
+                    width: 22px;
+                    colorize: Theme.accent;
+                }
+                Rectangle {
+                    width: 3px;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: App.edit-id != 0 ? "Редактирование" : App.reply-name;
+                        color: Theme.accent;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: App.reply-text;
+                        color: Theme.text-dim;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: @image-url("icons/tg/close.svg");
+                        width: 34px;
+                        height: 34px;
+                        icon-size: 20px;
+                        clicked => { App.cancel-compose(); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: end;
+                    IconButton {
+                        icon: @image-url("icons/tg/attach.svg");
+                        width: 42px;
+                        height: 42px;
+                        icon-size: 24px;
+                        enabled: App.edit-id == 0;
+                        clicked => { App.attach(); }
+                    }
+                }
+                box := Rectangle {
+                    horizontal-stretch: 1;
+                    height: min(180px, max(42px, input.preferred-height + 20px));
+                    clip: true;
+                    flick := Flickable {
+                        content-height: max(self.height, input.preferred-height + 20px);
+                        input := TextInput {
+                            x: 4px;
+                            y: 10px;
+                            width: box.width - 8px;
+                            text <=> App.draft;
+                            single-line: false;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                            font-size: 15.5px;
+                            selection-background-color: Theme.accent-strong;
+                            key-pressed(e) => {
+                                if e.text == Key.Return && !e.modifiers.shift && !e.modifiers.control {
+                                    root.send-now();
+                                    return accept;
+                                }
+                                if e.text == Key.Escape {
+                                    App.cancel-compose();
+                                    return accept;
+                                }
+                                if e.text == Key.UpArrow && self.text == "" && App.edit-id == 0 {
+                                    App.edit(-1);
+                                    return accept;
+                                }
+                                reject
+                            }
+                            edited => { App.typing(); }
+                            cursor-position-changed(p) => {
+                                if p.y + flick.content-y + 30px > flick.height {
+                                    flick.content-y = flick.height - p.y - 30px;
+                                }
+                                if p.y + flick.content-y < 0 {
+                                    flick.content-y = -p.y;
+                                }
+                            }
+                        }
+                    }
+                    if App.draft == "": Text {
+                        x: 5px;
+                        y: 10px;
+                        text: App.edit-id != 0 ? "Новый текст…" : "Сообщение";
+                        color: Theme.text-dim;
+                        font-size: 15.5px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: end;
+                    IconButton {
+                        icon: @image-url("icons/tg/smile.svg");
+                        width: 42px;
+                        height: 42px;
+                        icon-size: 24px;
+                        tint: App.picker-open ? Theme.accent : Theme.text-dim;
+                        clicked => { App.open-picker(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Круглая кнопка отправки, как в Telegram Web.
+    VerticalLayout {
+        alignment: end;
+        send-btn := Rectangle {
+            width: 52px;
+            height: 52px;
+            border-radius: 26px;
+            background: send-ta.pressed ? Theme.accent-strong.darker(15%) : send-ta.has-hover ? Theme.accent-strong.brighter(10%) : Theme.accent-strong;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #00000059;
+            animate background { duration: 120ms; }
+            Image {
+                source: App.edit-id != 0 ? @image-url("icons/tg/check.svg") : @image-url("icons/tg/send_filled.svg");
+                width: 26px;
+                colorize: white;
+            }
+            send-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.send-now(); }
+            }
+        }
+    }
+}
+
+export component ChatPane inherits Rectangle {
+    background: transparent;
+
+    if App.open-id == "": VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                background: Theme.day-pill;
+                border-radius: 16px;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    Text {
+                        text: "Выберите чат, чтобы начать общение";
+                        color: #e6e6eb;
+                        font-size: 14px;
+                    }
+                }
+            }
+        }
+    }
+
+    if App.open-id != "": VerticalLayout {
+        spacing: 6px;
+        Header { }
+        Rectangle {
+            vertical-stretch: 1;
+            property <int> scroll-req: App.scroll-request;
+            // Высоты строк ListView уточняются после первой отрисовки,
+            // поэтому прокрутку доводим несколькими короткими шагами.
+            property <int> fix-steps;
+            function apply-scroll() {
+                if App.scroll-mode == 0 {
+                    // К последнему сообщению.
+                    list.ensure-row-visible(App.scroll-row, ScrollBehavior.instant);
+                    if list.content-height > list.visible-height {
+                        list.content-y = list.visible-height - list.content-height;
+                    }
+                } else {
+                    list.ensure-row-visible(App.scroll-row, ScrollBehavior.instant);
+                }
+            }
+            changed scroll-req => {
+                self.apply-scroll();
+                self.fix-steps = 4;
+                fix-timer.running = true;
+            }
+            fix-timer := Timer {
+                interval: 30ms;
+                running: false;
+                triggered => {
+                    parent.apply-scroll();
+                    parent.fix-steps -= 1;
+                    if parent.fix-steps <= 0 {
+                        self.running = false;
+                        // После подгрузки старых сообщений ensure-row-visible ставит
+                        // прежнее первое сообщение к нижнему краю — сдвигаем его наверх,
+                        // чтобы лента не «прыгала».
+                        if App.scroll-mode == 2 {
+                            list.content-y = max(list.content-y - (list.visible-height - 90px), list.visible-height - list.content-height);
+                        }
+                    }
+                }
+            }
+
+            // Колесо мыши прокручивает плавно, и событие `scrolled` приходит в начале
+            // анимации со старой позицией. Поэтому после прокрутки ещё ~1 с
+            // проверяем реальное положение ленты.
+            property <int> watch-ticks;
+            function check-position() {
+                App.at-bottom = list.content-y <= list.visible-height - list.content-height + 120px;
+                if list.content-y > -700px && !App.loading-older && !App.history-start && App.messages.length > 0 {
+                    App.loading-older = true;
+                    App.load-older();
+                }
+            }
+            watch-timer := Timer {
+                interval: 120ms;
+                running: parent.watch-ticks > 0;
+                triggered => {
+                    parent.check-position();
+                    parent.watch-ticks -= 1;
+                }
+            }
+
+            list := ListView {
+                for m[i] in App.messages: Bubble {
+                    m: m;
+                    first: i == 0 && App.history-start;
+                    bubble-max: min(560px, list.visible-width * 0.74);
+                }
+                // Пока пользователь внизу ленты, держим её внизу при любом
+                // изменении высоты (новые сообщения, подгрузка фото, ресайз окна).
+                // Во время прокрутки пользователем (watch-ticks > 0) не прилипаем:
+                // иначе подгрузка высот строк тянет ленту обратно вниз.
+                changed content-height => {
+                    if App.at-bottom && parent.watch-ticks == 0 && self.content-height > self.visible-height {
+                        self.content-y = self.visible-height - self.content-height;
+                    }
+                }
+                changed visible-height => {
+                    if App.at-bottom && parent.watch-ticks == 0 && self.content-height > self.visible-height {
+                        self.content-y = self.visible-height - self.content-height;
+                    }
+                }
+                scrolled => {
+                    parent.watch-ticks = 9;
+                    parent.check-position();
+                }
+            }
+
+            if App.loading-older: Rectangle {
+                y: 10px;
+                width: 120px;
+                height: 28px;
+                border-radius: 14px;
+                background: Theme.day-pill;
+                Text {
+                    text: "Загрузка…";
+                    color: #e6e6eb;
+                    font-size: 12.5px;
+                }
+            }
+
+            if !App.at-bottom: Rectangle {
+                x: parent.width - self.width - 14px;
+                y: parent.height - self.height - 10px;
+                width: 48px;
+                height: 48px;
+                border-radius: 24px;
+                background: down-ta.has-hover ? Theme.hover : Theme.surface;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000080;
+                Image {
+                    source: @image-url("icons/tg/down.svg");
+                    width: 26px;
+                    colorize: Theme.text-dim;
+                }
+                down-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { App.scroll-to-latest(); }
+                }
+            }
+        }
+        if !App.open-read-only: Composer { }
+        if App.open-read-only: Rectangle {
+            height: 52px;
+            border-radius: 26px;
+            background: Theme.surface.with-alpha(0.97);
+            Text {
+                text: "Только чтение";
+                color: Theme.text-dim;
+                font-size: 14px;
+            }
+        }
+    }
+}

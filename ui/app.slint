@@ -1,0 +1,156 @@
+// Корневой файл интерфейса Rustgram.
+
+// Roboto — шрифт Telegram Web: ровные метрики, текст в «капсулах» стоит по центру.
+import "fonts/Roboto.ttf";
+
+import { Theme, App, ChatItem, FolderItem, MessageItem, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine } from "globals.slint";
+import { LoginScreen } from "login.slint";
+import { Sidebar } from "sidebar.slint";
+import { ChatPane } from "chat.slint";
+import { DeletedLogDialog, VersionsDialog, ForwardDialog, ConfirmReadAll, SearchPanel } from "dialogs.slint";
+import { ProfilePanel, PickerPanel, PhotoViewer } from "panels.slint";
+
+export { Theme, App, ChatItem, FolderItem, MessageItem, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine }
+
+/// Иконка в системном трее.
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("icons/app.svg");
+    tooltip: self.ghost ? "Rustgram — режим призрака" : "Rustgram";
+    in-out property <bool> ghost;
+    in property <int> unread;
+    callback show-window();
+    callback toggle-ghost();
+    callback read-all();
+    callback quit();
+    clicked => { root.show-window(); }
+
+    Menu {
+        MenuItem {
+            title: "Открыть Rustgram";
+            activated => { root.show-window(); }
+        }
+        MenuItem {
+            title: "Режим призрака";
+            checkable: true;
+            checked: root.ghost;
+            activated => { root.toggle-ghost(); }
+        }
+        MenuItem {
+            title: "Прочитать всё";
+            activated => { root.read-all(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Выход";
+            activated => { root.quit(); }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: App.ghost ? "Rustgram 👻" : "Rustgram";
+    icon: @image-url("icons/app.svg");
+    preferred-width: 1240px;
+    preferred-height: 820px;
+    min-width: 760px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: "Roboto";
+    default-font-size: 14px;
+
+    changed minimized => { App.window-minimized(self.minimized); }
+
+    property <int> toast-serial: App.toast-serial;
+    property <bool> toast-visible;
+    changed toast-serial => {
+        root.toast-visible = App.toast != "";
+        toast-timer.running = false;
+        toast-timer.running = App.toast != "";
+    }
+    toast-timer := Timer {
+        interval: 4s;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.toast-visible = false;
+        }
+    }
+
+    // ── Фон: минималистичные точки + мягкая цветная подсветка.
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("icons/dots.svg");
+        horizontal-tiling: repeat;
+        vertical-tiling: repeat;
+    }
+    Rectangle {
+        x: parent.width - 520px;
+        y: -420px;
+        width: 1000px;
+        height: 1000px;
+        background: @radial-gradient(circle, #8774e133 0%, #8774e100 70%);
+    }
+    Rectangle {
+        x: -420px;
+        y: parent.height - 560px;
+        width: 960px;
+        height: 960px;
+        background: @radial-gradient(circle, #4f7dff1f 0%, #4f7dff00 70%);
+    }
+
+    if App.screen != "main": LoginScreen { }
+
+    if App.screen == "main": HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+        Sidebar {
+            width: clamp(root.width * 0.3, 300px, 420px);
+        }
+        ChatPane {
+            horizontal-stretch: 1;
+        }
+        // Правая панель: одна из трёх, такая же скруглённая, как список чатов.
+        if App.open-id != "" && App.picker-open: PickerPanel {
+            width: 360px;
+        }
+        if App.open-id != "" && App.profile-open && !App.picker-open: ProfilePanel {
+            width: 360px;
+        }
+        if App.open-id != "" && App.search-open && !App.picker-open && !App.profile-open: SearchPanel {
+            width: 360px;
+        }
+    }
+
+    if App.deleted-open: DeletedLogDialog { }
+    if App.versions-open: VersionsDialog { }
+    if App.forward-open: ForwardDialog { }
+    if App.confirm-read-all: ConfirmReadAll { }
+    if App.viewer-open: PhotoViewer { }
+
+    if root.toast-visible: Rectangle {
+        y: parent.height - self.height - 24px;
+        width: min(toast-layout.preferred-width, parent.width - 40px);
+        height: toast-layout.preferred-height;
+        border-radius: 12px;
+        background: App.toast-error ? #4a2028 : #24384d;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000080;
+        toast-layout := HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            Text {
+                text: App.toast;
+                color: App.toast-error ? #ffb4b4 : Theme.text;
+                font-size: 14px;
+                wrap: word-wrap;
+                max-width: 560px;
+            }
+        }
+        TouchArea {
+            clicked => { root.toast-visible = false; }
+        }
+    }
+}

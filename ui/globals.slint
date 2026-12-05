@@ -1,0 +1,319 @@
+// Общие типы, тема и глобальное состояние приложения.
+
+export global Theme {
+    // Палитра в духе тёмной темы Telegram Web K.
+    out property <color> bg: #0f0f12;
+    out property <color> surface: #212121;
+    out property <color> surface-2: #2c2c2e;
+    out property <color> sidebar: #212121;
+    out property <color> header: #212121;
+    out property <color> hover: #2c2c2e;
+    out property <color> selected: #8774e1;
+    out property <color> bubble-in: #212121;
+    out property <color> bubble-out: #8774e1;
+    out property <color> text: #ffffff;
+    out property <color> text-dim: #aaaaaa;
+    out property <color> text-dim-out: #ffffffb8;
+    out property <color> accent: #a695ff;
+    out property <color> accent-strong: #8774e1;
+    out property <color> badge: #8774e1;
+    out property <color> badge-muted: #5b5b60;
+    out property <color> danger: #ff6b6b;
+    out property <color> danger-bg: #3d1d24;
+    out property <color> separator: #ffffff0f;
+    out property <color> input: #2c2c2e;
+    out property <color> card: #212121;
+    out property <color> ghost: #5ee0c8;
+    out property <color> day-pill: #26262bd9;
+    out property <length> panel-radius: 18px;
+}
+
+export struct ChatItem {
+    id: string,
+    name: string,
+    initials: string,
+    color: color,
+    avatar: image,
+    has-avatar: bool,
+    preview: string,
+    time: string,
+    unread: int,
+    mentions: int,
+    muted: bool,
+    pinned: bool,
+    unread-mark: bool,
+    // 0 — последнее сообщение не моё, 1 — отправлено, 2 — прочитано
+    out-state: int,
+    typing: string,
+    kind: int,
+}
+
+export struct FolderItem {
+    id: int,
+    title: string,
+    unread: int,
+}
+
+/// Кусок текста сообщения: слово или эмодзи-картинка.
+export struct Seg {
+    text: string,
+    emoji: bool,
+    img: image,
+    loaded: bool,
+}
+
+export struct RichLine {
+    segs: [Seg],
+    // Оценка ширины строки без переносов (для ширины «пузыря»).
+    w: length,
+}
+
+export struct MessageItem {
+    id: int,
+    out: bool,
+    service: bool,
+    day: string,
+    sender: string,
+    sender-color: color,
+    show-sender: bool,
+    text: string,
+    time: string,
+    edited: bool,
+    edits: int,
+    deleted: bool,
+    deleted-time: string,
+    fwd: string,
+    reply-id: int,
+    reply-name: string,
+    reply-text: string,
+    // 0 нет, 1 фото, 2 видео, 3 файл, 4 стикер, 5 голосовое, 6 аудио, 7 gif, 8 прочее, 9 анимированный стикер
+    media-kind: int,
+    media-title: string,
+    media-sub: string,
+    has-image: bool,
+    image-loaded: bool,
+    image: image,
+    img-w: length,
+    img-h: length,
+    downloading: bool,
+    downloaded: bool,
+    read: bool,
+    highlight: bool,
+    // Короткое сообщение: время в той же строке, что и текст.
+    compact: bool,
+    // Продолжение серии сообщений от того же отправителя.
+    cont: bool,
+    // Текст с эмодзи-картинками (по строкам), иначе — обычный `text`.
+    rich: bool,
+    lines: [RichLine],
+    // Сообщение только из 1–3 эмодзи: крупно, без «пузыря».
+    jumbo: bool,
+}
+
+export struct EmojiCell {
+    e: string,
+    img: image,
+    loaded: bool,
+}
+
+export struct EmojiRow {
+    title: string,
+    items: [EmojiCell],
+}
+
+
+export struct PickCell {
+    idx: int,
+    img: image,
+    loaded: bool,
+}
+
+export struct PickRow {
+    title: string,
+    gif: bool,
+    items: [PickCell],
+}
+
+export struct SearchItem {
+    chat-id: string,
+    msg-id: int,
+    title: string,
+    text: string,
+    time: string,
+    deleted: bool,
+}
+
+export struct VersionItem {
+    label: string,
+    text: string,
+    current: bool,
+}
+
+export global App {
+    // ── экраны: "connecting" | "api" | "phone" | "code" | "password" | "main"
+    in-out property <string> screen: "connecting";
+    in property <string> password-hint;
+    in property <string> phone-shown;
+    in property <bool> busy;
+
+    // ── уведомления внизу окна
+    in property <string> toast;
+    in property <bool> toast-error;
+    in property <int> toast-serial;
+    in property <string> connection;
+    in property <string> me-name;
+    in property <string> me-initials;
+    in property <string> me-phone;
+    in property <string> me-username;
+    in property <image> me-avatar;
+    in property <bool> me-has-avatar;
+
+    // ── список чатов
+    in property <[ChatItem]> chats;
+    in property <[FolderItem]> folders;
+    in-out property <int> current-folder: 0;
+    in-out property <string> chat-filter;
+
+    // ── открытый чат
+    in property <string> open-id;
+    in property <string> open-name;
+    in property <string> open-status;
+    in property <bool> open-status-active;
+    in property <string> open-initials;
+    in property <color> open-color;
+    in property <image> open-avatar;
+    in property <bool> open-has-avatar;
+    in property <int> open-unread;
+    in property <bool> open-read-only;
+
+    in property <[MessageItem]> messages;
+    in property <bool> history-start;
+    in-out property <bool> loading-older;
+    in property <int> scroll-request;
+    in property <int> scroll-row;
+    // 0 — вниз к последнему, 1 — показать строку, 2 — удержать строку после подгрузки старых
+    in property <int> scroll-mode;
+    // Загрузка всей истории открытого чата
+    in property <bool> syncing;
+    in property <string> sync-status;
+    in-out property <bool> at-bottom: true;
+
+    // ── поле ввода
+    in-out property <string> draft;
+    in property <int> reply-id;
+    in property <string> reply-name;
+    in property <string> reply-text;
+    in property <int> edit-id;
+    in property <int> focus-request;
+
+    // ── настройки
+    in-out property <bool> ghost;
+    in-out property <bool> ghost-no-read: true;
+    in-out property <bool> ghost-no-online: true;
+    in-out property <bool> ghost-no-typing: true;
+    in-out property <bool> ghost-read-on-send;
+    in-out property <bool> save-deleted: true;
+    in-out property <bool> save-edits: true;
+    in-out property <bool> show-deleted: true;
+    in-out property <bool> auto-photos: true;
+    in property <string> stats;
+    in property <string> data-path;
+    in property <string> read-all-progress;
+
+    // ── панели и диалоги
+    in-out property <bool> settings-open;
+    in-out property <bool> deleted-open;
+    in-out property <bool> versions-open;
+    in-out property <bool> forward-open;
+    in-out property <bool> search-open;
+    in-out property <bool> confirm-read-all;
+    in property <[SearchItem]> deleted-items;
+    in property <[VersionItem]> versions;
+    in property <string> versions-title;
+    in property <[ChatItem]> forward-chats;
+    in property <[SearchItem]> search-results;
+    in-out property <bool> search-all;
+    in property <string> search-status;
+
+    // ── правая панель: эмодзи / стикеры / GIF
+    in-out property <bool> picker-open;
+    in-out property <int> picker-tab;
+    in property <[EmojiRow]> emoji-rows;
+    in property <[PickRow]> sticker-rows;
+    in property <[PickRow]> gif-rows;
+    in property <bool> picker-loading;
+
+    // ── правая панель: профиль собеседника
+    in-out property <bool> profile-open;
+    in property <string> profile-phone;
+    in property <string> profile-username;
+    in property <string> profile-about;
+    in property <string> profile-members;
+    in property <bool> profile-muted;
+
+    // ── просмотр фото
+    in-out property <bool> viewer-open;
+    in property <image> viewer-image;
+    in property <bool> viewer-loaded;
+    in property <string> viewer-title;
+
+    // ── вход
+    callback submit-api(string, string);
+    callback submit-phone(string);
+    callback submit-code(string);
+    callback submit-password(string);
+    callback back-to-phone();
+    callback open-link(string);
+
+    // ── список чатов
+    callback select-folder(int);
+    callback filter-chats(string);
+    callback open-chat(string);
+    callback chat-mark-read(string);
+    callback read-all();
+    callback toggle-ghost();
+    callback settings-changed();
+    callback logout();
+    callback show-deleted-log();
+    callback clear-deleted-log();
+    callback refresh();
+
+    // ── лента сообщений
+    callback load-older();
+    callback sync-history();
+    callback send(string);
+    callback attach();
+    callback typing();
+    callback cancel-compose();
+    callback mark-read();
+    callback scroll-to-latest();
+    callback reply(int);
+    callback edit(int);
+    callback delete(int, bool);
+    callback copy-text(int);
+    callback forward(int);
+    callback forward-to(string);
+    callback filter-forward(string);
+    callback download(int);
+    callback open-file(int);
+    callback load-image(int);
+    callback show-versions(int);
+    callback goto-message(int);
+
+    // ── поиск
+    callback search(string);
+    callback search-open-result(string, int);
+
+    // ── панели
+    callback open-picker();
+    callback insert-emoji(string);
+    callback send-pick(int);
+    callback open-profile();
+    callback toggle-mute();
+    callback viewer-download();
+    callback viewer-forward();
+    callback viewer-external();
+
+    // ── окно
+    callback window-minimized(bool);
+}

@@ -1,0 +1,276 @@
+// Всплывающие панели: настройки, журнал удалённых, история правок,
+// пересылка, поиск, подтверждение «прочитать всё».
+
+import { ListView } from "std-widgets.slint";
+import { Theme, App, SearchItem, ChatItem } from "globals.slint";
+import { IconButton, Field, PrimaryButton, FlatButton, ToggleRow } from "widgets.slint";
+import { ChatRow } from "sidebar.slint";
+
+/// Затемнение фона + карточка по центру.
+component Modal inherits Rectangle {
+    in property <string> title;
+    in property <length> card-width: 440px;
+    in property <length> card-height: 0px;
+    callback close();
+    background: #000000a0;
+    TouchArea {
+        clicked => { root.close(); }
+    }
+    card := Rectangle {
+        width: min(root.card-width, root.width - 40px);
+        height: root.card-height > 0 ? min(root.card-height, root.height - 40px) : min(layout.preferred-height, root.height - 40px);
+        background: Theme.surface;
+        border-radius: Theme.panel-radius;
+        drop-shadow-blur: 30px;
+        drop-shadow-color: #00000080;
+        clip: true;
+        // Клики по карточке не должны закрывать окно.
+        TouchArea { }
+        layout := VerticalLayout {
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 8px;
+                padding-top: 8px;
+                height: 52px;
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: @image-url("icons/tg/close.svg");
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+            @children
+        }
+    }
+}
+
+
+component ResultRow inherits Rectangle {
+    in property <SearchItem> item;
+    callback clicked();
+    height: layout.preferred-height;
+    background: ta.has-hover ? Theme.hover : transparent;
+    layout := VerticalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.item.title;
+                color: Theme.accent;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.item.time;
+                color: root.item.deleted ? Theme.danger : Theme.text-dim;
+                font-size: 12px;
+            }
+        }
+        Text {
+            text: root.item.text;
+            color: Theme.text;
+            font-size: 14px;
+            wrap: word-wrap;
+            max-height: 80px;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component DeletedLogDialog inherits Modal {
+    title: "Удалённые сообщения";
+    card-width: 600px;
+    card-height: 760px;
+    close => { App.deleted-open = false; }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 12px;
+        padding-bottom: 6px;
+        Text {
+            text: App.deleted-items.length == 0 ? "Пока ничего не удалялось." : "Нажмите на сообщение, чтобы открыть его в чате.";
+            color: Theme.text-dim;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if App.deleted-items.length > 0: FlatButton {
+            text: "Очистить журнал";
+            tone: Theme.danger;
+            clicked => { App.clear-deleted-log(); }
+        }
+    }
+    ListView {
+        vertical-stretch: 1;
+        for item in App.deleted-items: ResultRow {
+            item: item;
+            clicked => {
+                App.deleted-open = false;
+                App.search-open-result(item.chat-id, item.msg-id);
+            }
+        }
+    }
+}
+
+export component VersionsDialog inherits Modal {
+    title: App.versions-title;
+    card-width: 520px;
+    card-height: 640px;
+    close => { App.versions-open = false; }
+    ListView {
+        vertical-stretch: 1;
+        for v in App.versions: VerticalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 4px;
+            Text {
+                text: v.label;
+                color: v.current ? Theme.accent : Theme.text-dim;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            Rectangle {
+                background: v.current ? Theme.bubble-out : Theme.bubble-in;
+                border-radius: 10px;
+                HorizontalLayout {
+                    padding: 10px;
+                    Text {
+                        text: v.text == "" ? "(пусто)" : v.text;
+                        color: Theme.text;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ForwardDialog inherits Modal {
+    title: "Переслать в…";
+    card-width: 420px;
+    card-height: 640px;
+    close => { App.forward-open = false; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-bottom: 8px;
+        Field {
+            placeholder: "Поиск чата";
+            edited(t) => { App.filter-forward(t); }
+            init => { self.focus-input(); }
+        }
+    }
+    ListView {
+        vertical-stretch: 1;
+        for c in App.forward-chats: ChatRow {
+            chat: c;
+            compact: true;
+            clicked => {
+                App.forward-open = false;
+                App.forward-to(c.id);
+            }
+        }
+    }
+}
+
+export component ConfirmReadAll inherits Modal {
+    title: "Прочитать всё?";
+    card-width: 380px;
+    close => { App.confirm-read-all = false; }
+    VerticalLayout {
+        padding: 20px;
+        padding-top: 0px;
+        spacing: 16px;
+        Text {
+            text: "Все чаты, группы и каналы будут отмечены прочитанными, включая упоминания и реакции. Собеседники увидят отметки о прочтении (даже в режиме призрака).";
+            color: Theme.text-dim;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            PrimaryButton {
+                text: "Отмена";
+                tone: Theme.badge-muted;
+                clicked => { App.confirm-read-all = false; }
+            }
+            PrimaryButton {
+                text: "Прочитать";
+                clicked => {
+                    App.confirm-read-all = false;
+                    App.read-all();
+                }
+            }
+        }
+    }
+}
+
+export component SearchPanel inherits Rectangle {
+    background: Theme.sidebar.with-alpha(0.96);
+    border-radius: Theme.panel-radius;
+    clip: true;
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 8px;
+            spacing: 6px;
+            q := Field {
+                placeholder: App.search-all ? "Поиск во всех чатах" : "Поиск в чате";
+                accepted(t) => { App.search(t); }
+                init => { self.focus-input(); }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/tg/close.svg");
+                    clicked => { App.search-open = false; }
+                }
+            }
+        }
+        ToggleRow {
+            title: "Во всех чатах (локальная база)";
+            checked <=> App.search-all;
+            toggled => {
+                if q.text != "" {
+                    App.search(q.text);
+                }
+            }
+        }
+        if App.search-status != "": HorizontalLayout {
+            padding-left: 14px;
+            padding-bottom: 4px;
+            Text {
+                text: App.search-status;
+                color: Theme.text-dim;
+                font-size: 12px;
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for item in App.search-results: ResultRow {
+                item: item;
+                clicked => { App.search-open-result(item.chat-id, item.msg-id); }
+            }
+        }
+    }
+}
