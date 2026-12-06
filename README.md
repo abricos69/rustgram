@@ -38,6 +38,9 @@ and adds the privacy features power users actually want.
   videos show a preview with the duration.
 - 🎤 **Voice messages play in the chat** — waveform, seeking, and 1.5× / 2× speed that keeps the
   voice natural (no chipmunk effect). In ghost mode the sender doesn't see that you listened.
+- 📹 **Round video messages play in the chat** with sound: a progress ring, the same 1.5× / 2× speed,
+  and the next voice or round message plays automatically. The picture follows the audio clock,
+  so pause and speed-up can never drift out of sync.
 - 👤 Contact profile panel, built-in photo viewer, Telegram folders and archive,
   server-side and local search (including deleted messages), reply / edit / delete / forward / copy,
   file and photo sending, downloads, Windows notifications, tray icon, drafts,
@@ -51,7 +54,7 @@ and adds the privacy features power users actually want.
 | UI | [Slint](https://slint.dev) — ahead-of-time compiled UI, virtualized lists; a fast software renderer by default (~50 MB RAM), OpenGL optional |
 | Storage | SQLite in WAL mode with a separate read connection and FTS5 full-text search |
 | Concurrency | tokio — network and disk never block the UI; updates are coalesced into batches |
-| Media | ThorVG for animated stickers; pure-Rust VP9 for video stickers; Media Foundation (built into Windows, GPU decoding) for GIFs; a pure-Rust audio stack for voice messages (Opus, time-stretch, WASAPI) |
+| Media | ThorVG for animated stickers; pure-Rust VP9 for video stickers; Media Foundation (built into Windows, GPU decoding) for GIFs and round videos; a pure-Rust audio stack for voice messages (Opus, time-stretch, WASAPI) |
 | Allocator | mimalloc |
 | Build | Rust 2024, fat LTO, single codegen unit |
 
@@ -73,7 +76,7 @@ Voice messages decode at **~1000× real time** and are played straight from the 
 decoded audio is never kept in memory, and the audio device is only open while something is playing.
 
 Performance work is ongoing — see the [roadmap](docs/ROADMAP.md) for the speed budgets
-and what comes next (round video messages, albums, the media viewer, formatting, reactions).
+and what comes next (albums, the media viewer, formatting, reactions).
 
 ## Getting started
 
@@ -103,12 +106,12 @@ in a `data` folder next to the executable:
 | `rustgram.db` | session, chats, messages, deleted messages, edit history |
 | `settings.json` | api_id / api_hash and preferences |
 | `cache.db` | cached avatars and emoji |
-| `media\` | cached photos, stickers, GIFs, video previews and voice messages |
+| `media\` | cached photos, stickers, GIFs, video previews, voice and round video messages |
 | `downloads\` | downloaded files |
 | `rustgram.log` | log file |
 
 Want to look around without signing in? Run `rustgram.exe --demo` — it uses a separate
-`data\demo.db` with sample chats, animated stickers, GIFs and voice messages.
+`data\demo.db` with sample chats, animated stickers, GIFs, voice and round video messages.
 
 Closing the window minimizes Rustgram to the tray; quit from the tray menu.
 
@@ -130,7 +133,7 @@ online before the client sends the offline status.
   (it was running or had seen that chat earlier).
 - Secret chats and calls are not supported (grammers doesn't implement them).
 - Videos open in the system player for now (in-app playback with sound comes with the media viewer).
-- Voice messages stop when you switch to another chat (there is no mini player yet).
+- Voice and round video messages stop when you switch to another chat (there is no mini player yet).
 - New accounts can only be registered in the official app.
 
 ## Building from source
@@ -164,7 +167,8 @@ src/
   emoji.rs    — Telegram-style emoji images
   anim.rs     — animated stickers: ThorVG rendering, LZ4 frame cache
   audio.rs    — voice messages: Ogg Opus decoding, WSOLA time-stretch, WASAPI output
-  video.rs    — GIFs: Media Foundation decoding to NV12 frames
+  video.rs    — GIFs: Media Foundation decoding to NV12 frames; frame-by-frame video streams
+  round.rs    — round video messages: AAC audio via Media Foundation, video frames on the audio clock
   webm.rs     — video stickers: WebM reader, VP9 + alpha decoding (vp9dec)
   background.rs — window background pre-rendered per window size
   cache.rs    — SQLite cache for small files (emoji, avatars)

@@ -12,6 +12,12 @@ pub const VOICES: i64 = 1007;
 
 /// Чат с GIF и видео.
 pub const VIDEOS: i64 = 1008;
+/// Чат с кружками.
+pub const ROUNDS: i64 = 1009;
+
+/// Кружок для демо: MP4 H.264 384×384 + AAC, звук — демо-голосовое, а полоса
+/// на картинке пульсирует с его громкостью (видно, совпадают ли звук и видео). 11 с, 100 КБ.
+const DEMO_ROUND: &[u8] = include_bytes!("../assets/demo-round.mp4");
 
 /// Видеостикер для демо: WebM VP9 с прозрачностью, 512×512, 2 с, 40 КБ.
 const DEMO_WEBM: &[u8] = include_bytes!("../assets/demo-sticker.webm");
@@ -73,6 +79,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_stickers(store));
     chats.push(seed_voices(store));
     chats.push(seed_videos(store));
+    chats.push(seed_rounds(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -148,6 +155,9 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(VIDEOS, 2).is_none() {
             store.upsert_chats(&[seed_videos(store)]);
         }
+        if store.get_message(ROUNDS, 2).is_none() {
+            store.upsert_chats(&[seed_rounds(store)]);
+        }
         if store.get_message(STICKERS, 10).is_none() {
             store.upsert_chats(&[seed_stickers(store)]);
         }
@@ -172,6 +182,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_stickers(store));
     chats.push(seed_voices(store));
     chats.push(seed_videos(store));
+    chats.push(seed_rounds(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -341,6 +352,25 @@ fn seed_videos(store: &Store) -> ChatRow {
     }
     store.upsert_messages(&msgs, false);
     chat(VIDEOS, "GIF и видео", ChatKind::User, "🎬 Видео", 450, 0)
+}
+
+fn seed_rounds(store: &Store) -> ChatRow {
+    let intro = "Кружки играют прямо в ленте — со звуком, по нажатию 👇";
+    let mut msgs = vec![msg(ROUNDS, 1, false, "Кружки", 1_000, intro)];
+    for (id, out) in [(2, false), (3, true)] {
+        let mut m = msg(ROUNDS, id, out, if out { "Вы" } else { "Кружки" }, 900 - id as i64 * 30, "");
+        m.media_kind = MediaKind::Round;
+        m.media_desc = "Видеосообщение 0:11".into();
+        m.media_w = 11;
+        m.media_size = DEMO_ROUND.len() as i64;
+        let path = crate::tg::media_cache_path(ROUNDS, id, MediaKind::Round);
+        if !path.exists() {
+            let _ = std::fs::write(&path, DEMO_ROUND);
+        }
+        msgs.push(m);
+    }
+    store.upsert_messages(&msgs, false);
+    chat(ROUNDS, "Кружки", ChatKind::User, "📹 Видеосообщение", 400, 0)
 }
 
 /// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.

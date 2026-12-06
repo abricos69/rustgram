@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use slint::{Color, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::config::{self, Settings};
 use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
@@ -205,6 +205,9 @@ fn text_width(s: &str) -> f32 {
 
 /// Размер картинки в ленте с сохранением пропорций.
 fn fit_size(w: i32, h: i32, kind: MediaKind) -> (f32, f32) {
+    if kind == MediaKind::Round {
+        return (ROUND, ROUND);
+    }
     let sticker = kind.is_sticker();
     let (max_w, max_h) = if sticker { (STICKER, STICKER) } else { (360.0, 380.0) };
     let (w, h) = if w <= 0 || h <= 0 { (max_w, max_w * 0.75) } else { (w as f32, h as f32) };
@@ -325,6 +328,8 @@ impl FeedModel {
 
 /// Размер стикера в ленте, логические пиксели.
 pub const STICKER: f32 = 180.0;
+/// Диаметр кружка в ленте (логические пиксели).
+pub const ROUND: f32 = 240.0;
 /// Сколько памяти могут занимать сжатые кадры анимаций (всех чатов).
 const ANIM_BUDGET: usize = 64 << 20;
 
@@ -493,6 +498,8 @@ struct Ui {
     images: ImageCache<(i64, i32)>,
     /// Плеер голосовых (поток `audio` создаётся при первом проигрывании).
     player: Option<crate::audio::Player>,
+    /// Плеер кружков (видео по часам звука из `player`).
+    rounds: Option<crate::round::Rounds>,
     /// Голосовое в плеере (чат, сообщение) и идёт ли звук.
     voice: Option<(i64, i32)>,
     voice_playing: bool,
@@ -714,6 +721,7 @@ pub fn setup(
         shown: Vec::new(),
         images: ImageCache::new(IMAGE_BUDGET),
         player: None,
+        rounds: None,
         voice: None,
         voice_playing: false,
         voice_pending: None,
@@ -776,6 +784,7 @@ fn run_bench() {
     let step = Rc::new(std::cell::Cell::new(0u32));
     let phase = Rc::new(std::cell::Cell::new((0.0f64, Instant::now())));
     let started = Rc::new(std::cell::Cell::new(false));
+    let ui_cpu = Rc::new(std::cell::Cell::new(0.0f64));
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
@@ -911,8 +920,36 @@ fn run_bench() {
                     (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
                     perf::rss_mb()
                 );
+                // Кружок без звука на 1x: звук, видео потоком и перерисовка круга.
+                with_ui(|u| {
+                    u.demo_open(demo::ROUNDS);
+                    while u.voice_tempo > 1.01 {
+                        u.voice_speed_next();
+                    }
+                    u.player().send(crate::audio::Cmd::Volume(0.0));
+                    u.voice_start(demo::ROUNDS, 2, 0.0);
+                });
             }
-            61..=187 => {}
+            // Замер — после разового старта (звук целиком, открытие файла и устройства).
+            190 => {
+                phase.set((perf::cpu_ms(), Instant::now()));
+                ui_cpu.set(perf::thread_cpu_ms());
+            }
+            210 => {
+                let (cpu, t) = phase.get();
+                let at = with_ui(|u| u.app().get_voice_time().to_string()).unwrap_or_default();
+                log::info!(
+                    target: "rustgram::perf",
+                    "round video playing at 1x (position {at}): CPU {:.0} ms over {:.1} s ({:.1}% of one core; UI thread {:.0} ms), RSS {:.0} MB",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::thread_cpu_ms() - ui_cpu.get(),
+                    perf::rss_mb()
+                );
+                with_ui(|u| u.voice_stop());
+            }
+            61..=210 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1173,6 +1210,13 @@ impl Ui {
             "stickers" => self.demo_open(demo::STICKERS),
             "voices" => self.demo_open(demo::VOICES),
             "videos" => self.demo_open(demo::VIDEOS),
+            "rounds" => self.demo_open(demo::ROUNDS),
+            // Кружок играет (без звука) — для снимка: кадр видео и кольцо прогресса.
+            "round-playing" => {
+                self.demo_open(demo::ROUNDS);
+                self.player().send(crate::audio::Cmd::Volume(0.0));
+                self.voice_start(demo::ROUNDS, 2, 0.0);
+            }
             // Голосовое играет (без звука) на 1.5x — для снимка состояния плеера.
             "voice-playing" => {
                 self.demo_open(demo::VOICES);
@@ -1346,6 +1390,7 @@ impl Ui {
             Event::Voice { chat, id, pos_ms, dur_ms, playing, ended } => {
                 self.on_voice_state(chat, id, pos_ms, dur_ms, playing, ended)
             }
+            Event::RoundFrame { chat, id, buf } => self.on_round_frame(chat, id, buf),
             Event::VoiceFile { chat, id, path } => {
                 if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
                     self.refresh_row(id);
@@ -1355,7 +1400,9 @@ impl Ui {
                     (Some(at), Some(path)) if self.open == Some(chat) => self.voice_play(chat, id, path, at),
                     (Some(_), None) => {
                         self.voice_pending = None;
-                        self.apply(Event::Error("Не удалось скачать голосовое сообщение".into()));
+                        let round = self.find(id).is_some_and(|m| m.media_kind == MediaKind::Round);
+                        let what = if round { "видеосообщение" } else { "голосовое сообщение" };
+                        self.apply(Event::Error(format!("Не удалось скачать {what}")));
                     }
                     _ => {}
                 }
@@ -1955,6 +2002,7 @@ impl Ui {
             }
             MediaKind::Voice => ("Голосовое сообщение".to_string(), format!("{} · {size}", m.media_desc.trim_start_matches("Голосовое "))),
             MediaKind::Gif => ("GIF".into(), size),
+            MediaKind::Round => (fmt_dur(voice_secs(m)), size),
             // Метка на превью: длительность из подписи «Видео 0:15».
             MediaKind::Video => {
                 let dur = m.media_desc.rsplit(' ').next().filter(|t| t.contains(':')).unwrap_or("");
@@ -2156,6 +2204,12 @@ impl Ui {
                 self.image_requested.insert(key);
                 crate::video::render_sticker(chat, id, tg::media_cache_path(chat, id, kind), px, self.sink.clone());
             }
+            if kind == MediaKind::Round {
+                self.image_requested.insert(key);
+                let round_px = (ROUND * self.window.window().scale_factor()).round() as u32;
+                let path = tg::media_cache_path(chat, id, kind);
+                crate::video::round_poster(chat, id, path, round_px, self.sink.clone());
+            }
             // В демо нет сети: анимированные стикеры лежат в кэше заранее.
             if kind == MediaKind::AnimatedSticker {
                 self.image_requested.insert(key);
@@ -2170,7 +2224,8 @@ impl Ui {
             }
             return;
         }
-        // Стикеры маленькие — грузим их всегда; GIF и фото (и превью видео) — по настройкам.
+        // Стикеры маленькие — грузим их всегда; GIF и фото (и превью видео, и
+        // кружки) — по настройкам.
         let auto = match kind {
             k if k.is_sticker() => true,
             MediaKind::Gif => self.settings.autoplay_gifs,
@@ -2204,6 +2259,22 @@ impl Ui {
         self.player.get_or_insert_with(|| crate::audio::Player::new(sink))
     }
 
+    fn rounds(&mut self) -> &crate::round::Rounds {
+        let audio = self.player().clone();
+        let sink = self.sink.clone();
+        self.rounds.get_or_insert_with(|| crate::round::Rounds::new(audio, sink))
+    }
+
+    /// Кадр играющего кружка (уже круглый, с кольцом прогресса) — вместо превью.
+    fn on_round_frame(&mut self, chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel>) {
+        if self.voice != Some((chat, id)) {
+            return;
+        }
+        let app = self.app();
+        app.set_round_frame(Image::from_rgba8_premultiplied(buf));
+        app.set_round_live(true);
+    }
+
     fn voice_toggle(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
         if self.voice != Some((chat, id)) {
@@ -2235,11 +2306,12 @@ impl Ui {
         self.player().send(crate::audio::Cmd::Tempo(t));
     }
 
-    /// Начать голосовое: из кэша — сразу, иначе — после скачивания (файл в десятки КБ).
+    /// Начать голосовое или кружок: из кэша — сразу, иначе — после скачивания
+    /// (голосовое — десятки КБ, кружок — 1–3 МБ).
     fn voice_start(&mut self, chat: i64, id: i32, at: f32) {
         let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return };
         let m = &self.msgs[i];
-        let cached = tg::media_cache_path(chat, id, MediaKind::Voice);
+        let cached = tg::media_cache_path(chat, id, m.media_kind);
         let path = if cached.exists() {
             Some(cached)
         } else if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
@@ -2266,14 +2338,26 @@ impl Ui {
         let msg = self.msgs.binary_search_by_key(&id, |m| m.id).ok().map(|i| &self.msgs[i]);
         let dur = msg.map(voice_secs).unwrap_or(0);
         let incoming = msg.is_some_and(|m| !m.out);
+        let round = msg.is_some_and(|m| m.media_kind == MediaKind::Round);
         let app = self.app();
+        app.set_round_live(false);
         app.set_voice_id(id);
         app.set_voice_playing(true);
         app.set_voice_progress(at);
         app.set_voice_time(ss(format!("{} / {}", fmt_dur((dur as f32 * at) as u32), fmt_dur(dur))));
         let tempo = self.voice_tempo;
         self.player().send(crate::audio::Cmd::Tempo(tempo));
-        self.player().send(crate::audio::Cmd::Play { key: (chat, id), path, at });
+        if round {
+            let px = (ROUND * self.window.window().scale_factor()).round() as u32;
+            // Файл скачан по клику (автозагрузка выключена) — превью из него же.
+            if !self.images.contains(&(chat, id)) && self.image_requested.insert((chat, id)) {
+                crate::video::round_poster(chat, id, path.clone(), px, self.sink.clone());
+            }
+            let cmd = crate::round::Cmd::Play { key: (chat, id), path, at, px, dur_ms: dur * 1000 };
+            self.rounds().send(cmd);
+        } else {
+            self.player().send(crate::audio::Cmd::Play { key: (chat, id), path, at });
+        }
         // «Прослушано»: у отправителя пропадёт синяя точка. В режиме призрака воркер её не шлёт.
         if incoming && self.listened.insert((chat, id)) && !self.demo {
             self.tg.send(Cmd::MarkListened { chat, id });
@@ -2292,6 +2376,7 @@ impl Ui {
         app.set_voice_id(0);
         app.set_voice_playing(false);
         app.set_voice_progress(0.0);
+        app.set_round_live(false);
     }
 
     fn on_voice_state(&mut self, chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool) {
@@ -2305,8 +2390,13 @@ impl Ui {
             app.set_voice_id(0);
             app.set_voice_playing(false);
             app.set_voice_progress(0.0);
-            // Следующее голосовое ниже по ленте играет сразу, как в Telegram.
-            let next = self.msgs.iter().find(|m| m.id > id && m.media_kind == MediaKind::Voice).map(|m| m.id);
+            app.set_round_live(false);
+            // Следующее голосовое или кружок ниже по ленте играет сразу, как в Telegram.
+            let next = self
+                .msgs
+                .iter()
+                .find(|m| m.id > id && matches!(m.media_kind, MediaKind::Voice | MediaKind::Round))
+                .map(|m| m.id);
             if let Some(next) = next
                 && self.open == Some(chat)
             {
@@ -2694,9 +2784,12 @@ impl Ui {
     fn open_file(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
         let Some(m) = self.find(id).cloned() else { return };
-        // Анимированные и видеостикеры играют в ленте.
+        // Анимированные и видеостикеры играют в ленте, кружок — тоже (по клику).
         if matches!(m.media_kind, MediaKind::AnimatedSticker | MediaKind::VideoSticker) {
             return;
+        }
+        if m.media_kind == MediaKind::Round {
+            return self.voice_toggle(id);
         }
         // Фото открываем во встроенном просмотрщике.
         let cached_photo = config::media_dir().join(format!("{chat}_{id}.jpg"));

@@ -87,7 +87,7 @@ export struct MessageItem {
     reply-name: string,
     reply-text: string,
     // 0 нет, 1 фото, 2 видео, 3 файл, 4 стикер, 5 голосовое, 6 аудио, 7 gif, 8 прочее,
-    // 9 анимированный стикер, 10 звонок, 11 видеостикер
+    // 9 анимированный стикер, 10 звонок, 11 видеостикер, 12 кружок
     media-kind: int,
     media-title: string,
     media-sub: string,
@@ -325,6 +325,9 @@ export global App {
     in property <float> voice-progress;
     in property <string> voice-time;
     in property <string> voice-speed: "1x";
+    // Кружок играет (его id — voice-id): текущий кадр видео вместо превью.
+    in property <image> round-frame;
+    in property <bool> round-live;
     callback voice-toggle(int);
     // Перемотка (доля 0..1); у неиграющего сообщения — начать с этого места.
     callback voice-seek(int, float);

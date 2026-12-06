@@ -15,6 +15,7 @@ mod demo;
 mod emoji;
 mod loader;
 mod perf;
+mod round;
 mod session;
 mod store;
 mod thumb;

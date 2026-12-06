@@ -131,6 +131,8 @@ pub enum Event {
     Anim { chat: i64, id: i32, frames: Arc<crate::anim::Frames> },
     /// Состояние плеера голосовых (шлёт поток `audio`).
     Voice { chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool },
+    /// Кадр играющего кружка (шлёт поток `round`): уже круглый, с кольцом прогресса.
+    RoundFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel> },
     /// Файл голосового скачан (`None` — не удалось).
     VoiceFile { chat: i64, id: i32, path: Option<PathBuf> },
     DownloadDone { chat: i64, id: i32, path: String, open: bool },
@@ -1268,14 +1270,17 @@ fn classify_media(m: &Message) -> (MediaKind, String, i32, i32, i64) {
                 let dur = d.duration().unwrap_or(0.0) as i64;
                 // media_w — длительность в секундах (для плеера в ленте).
                 (MediaKind::Voice, format!("Голосовое {}:{:02}", dur / 60, dur % 60), dur as i32, 0, size)
+            } else if round {
+                // Кружок: media_w — длительность в секундах (как у голосовых).
+                let dur = d.duration().unwrap_or(0.0).round() as i64;
+                (MediaKind::Round, format!("Видеосообщение {}:{:02}", dur / 60, dur % 60), dur as i32, 0, size)
             } else if mime.starts_with("video/") {
                 if d.is_animated() {
                     (MediaKind::Gif, name.unwrap_or_else(|| "GIF".into()), w, h, size)
                 } else {
                     // Длительность — в подписи («Видео 0:15»): по ней лента рисует метку.
                     let dur = d.duration().unwrap_or(0.0).round() as i64;
-                    let label = if round { "Видеосообщение" } else { "Видео" };
-                    (MediaKind::Video, format!("{label} {}:{:02}", dur / 60, dur % 60), w, h, size)
+                    (MediaKind::Video, format!("Видео {}:{:02}", dur / 60, dur % 60), w, h, size)
                 }
             } else if mime.starts_with("audio/") {
                 let title = match (d.performer(), d.audio_title()) {
@@ -1434,6 +1439,7 @@ pub fn preview_text(m: &MsgRow, kind: ChatKind) -> String {
         match m.media_kind {
             MediaKind::Photo => "🖼 Фото".into(),
             MediaKind::Video => "📹 Видео".into(),
+            MediaKind::Round => "📹 Видеосообщение".into(),
             MediaKind::Gif => "GIF".into(),
             MediaKind::Voice => "🎤 Голосовое сообщение".into(),
             MediaKind::Audio => format!("🎵 {}", m.media_desc),
@@ -2127,15 +2133,16 @@ async fn set_muted(ctx: &Ctx, chat: i64, muted: bool) {
 // ═══════════════════════════ медиа ═══════════════════════════
 
 /// Файл медиа ленты в кэше: фото и превью видео — JPEG, стикер — WebP,
-/// анимированный стикер — TGS, голосовое — OGG, GIF — MP4.
+/// анимированный стикер — TGS, голосовое — OGG, GIF и кружок — MP4.
 pub fn media_cache_path(chat: i64, id: i32, kind: MediaKind) -> PathBuf {
     let ext = match kind {
         MediaKind::Sticker => "webp",
         MediaKind::AnimatedSticker => "tgs",
         MediaKind::VideoSticker => "webm",
         MediaKind::Voice => "ogg",
-        // GIF — это MP4 без звука; у видео в кэше лежит только превью (JPEG).
-        MediaKind::Gif => "mp4",
+        // GIF — это MP4 без звука, кружок — MP4 со звуком; у видео в кэше
+        // лежит только превью (JPEG).
+        MediaKind::Gif | MediaKind::Round => "mp4",
         _ => "jpg",
     };
     config::media_dir().join(format!("{chat}_{id}.{ext}"))
@@ -2269,7 +2276,9 @@ fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let video = d.mime_type().is_some_and(|m| m.starts_with("video/")) && !d.is_animated();
+            // Кружок — сам MP4 (обычно 1–3 МБ): первый кадр — превью, клик играет сразу.
+            let (_, round) = doc_attrs(d);
+            let video = d.mime_type().is_some_and(|m| m.starts_with("video/")) && !d.is_animated() && !round;
             let loc = if video {
                 // Видео: в ленте — превью-картинка (~320 px), сам файл качается по клику.
                 pick_photo_size(&thumbs).and_then(|t| t.to_raw_input_location())
@@ -2336,7 +2345,8 @@ async fn load_next_image(ctx: &Ctx) {
 /// Скачать файл сообщения в кэш медиа, если его там ещё нет. Возвращает путь.
 async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
     let (chat, id) = (row.chat_id, row.id);
-    if row.media_kind == MediaKind::Voice && !row.media_path.is_empty() && Path::new(&row.media_path).exists() {
+    let own_file = matches!(row.media_kind, MediaKind::Voice | MediaKind::Round);
+    if own_file && !row.media_path.is_empty() && Path::new(&row.media_path).exists() {
         return Some(PathBuf::from(&row.media_path));
     }
     let cache = media_cache_path(chat, id, row.media_kind);
@@ -2344,14 +2354,21 @@ async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
         return Some(cache);
     }
     let _span = crate::perf::Span::new("media.fetch", row.media_size as usize);
-    let tmp = cache.with_extension("part");
+    // Своё временное имя у каждой загрузки: превью кружка и «играть» могут
+    // качать один файл одновременно.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = cache.with_extension(format!("{}.part", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let finish = |tmp: &Path| {
+        // Файл уже положила другая загрузка (его могут уже читать) — эта лишняя.
+        if std::fs::rename(tmp, &cache).is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        cache.exists().then(|| cache.clone())
+    };
     // 1. По адресу, сохранённому вместе с сообщением, — без лишнего запроса.
     if let Some(f) = StoredFile::unpack(&row.media_loc) {
         match ctx.client.download_media(&f, &tmp).await {
-            Ok(()) => {
-                let _ = std::fs::rename(&tmp, &cache);
-                return Some(cache);
-            }
+            Ok(()) => return finish(&tmp),
             Err(e) => log::info!("media {chat}/{id}: stored location failed ({e}), refetching"),
         }
     }
@@ -2371,8 +2388,7 @@ async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
         let _ = std::fs::remove_file(&tmp);
         return None;
     }
-    let _ = std::fs::rename(&tmp, &cache);
-    Some(cache)
+    finish(&tmp)
 }
 
 async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
@@ -2388,6 +2404,12 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
     if row.media_kind == MediaKind::VideoSticker {
         let px = ctx.sh.sticker_px.load(Ordering::Relaxed);
         crate::video::render_sticker(chat, id, cache, px, ctx.sink.clone());
+        return;
+    }
+    if row.media_kind == MediaKind::Round {
+        let scale = ctx.sh.sticker_px.load(Ordering::Relaxed) as f32 / crate::ui::STICKER;
+        let px = (crate::ui::ROUND * scale).round() as u32;
+        crate::video::round_poster(chat, id, cache, px, ctx.sink.clone());
         return;
     }
     if row.media_kind == MediaKind::AnimatedSticker {

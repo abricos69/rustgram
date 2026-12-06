@@ -10,6 +10,10 @@
 //! ускорении стоит в 4–7 раз меньше, чем на 48 кГц, а звук тот же.
 //! Звуковое устройство открыто, только пока что-то играет (и несколько секунд
 //! после паузы — чтобы продолжение было мгновенным).
+//!
+//! Тот же плеер играет звук кружков (готовый PCM от `round.rs`), а видео
+//! кружка идёт по часам [`clock`]: пауза, перемотка и ускорение у картинки
+//! те же, что у звука.
 
 use std::collections::VecDeque;
 use std::num::{NonZeroU16, NonZeroU32};
@@ -36,16 +40,24 @@ pub const WAVE_BARS: u32 = 40;
 
 // ═══════════════════════════ OGG Opus ═══════════════════════════
 
-/// Разобранный OGG Opus: пакеты и их начало. Все позиции — в отсчётах частоты
-/// декодирования `rate` от начала потока.
+/// Звук для проигрывания: пакеты OGG Opus (голосовые) или готовый PCM (кружки).
+/// Все позиции — в отсчётах частоты декодирования `rate` от начала звука.
 pub struct Clip {
     rate: u32,
-    packets: Vec<Vec<u8>>,
-    starts: Vec<u64>,
-    /// Отсчёты в начале потока, которые нужно выбросить (`pre-skip` из OpusHead).
-    pre_skip: u64,
     /// Длительность в отсчётах (без pre-skip).
     total: u64,
+    data: Data,
+}
+
+enum Data {
+    Opus {
+        packets: Vec<Vec<u8>>,
+        starts: Vec<u64>,
+        /// Отсчёты в начале потока, которые нужно выбросить (`pre-skip` из OpusHead).
+        pre_skip: u64,
+    },
+    /// Моно PCM (кружок: звук из MP4 декодирует Media Foundation).
+    Pcm(Vec<f32>),
 }
 
 impl Clip {
@@ -80,7 +92,13 @@ impl Clip {
         let k = (OPUS_RATE / rate) as u64;
         let total = end.saturating_sub(pre_skip) / k;
         starts.iter_mut().for_each(|s| *s /= k);
-        (total > 0).then_some(Clip { rate, packets, starts, pre_skip: pre_skip / k, total })
+        let data = Data::Opus { packets, starts, pre_skip: pre_skip / k };
+        (total > 0).then_some(Clip { rate, total, data })
+    }
+
+    /// Готовый моно PCM в частоте `rate`.
+    pub fn from_pcm(rate: u32, pcm: Vec<f32>) -> Option<Clip> {
+        (rate > 0 && !pcm.is_empty()).then(|| Clip { rate, total: pcm.len() as u64, data: Data::Pcm(pcm) })
     }
 
     pub fn duration_ms(&self) -> u32 {
@@ -124,60 +142,80 @@ fn packet_samples(p: &[u8]) -> Option<usize> {
     (n > 0 && n <= 5_760).then_some(n)
 }
 
-/// Декодер с позицией в клипе.
+/// Позиция в клипе (и декодер, если клип — Opus).
 struct Source {
+    /// Сколько отсчётов клипа уже выдано.
+    pos: u64,
+    opus: Option<OpusState>,
+}
+
+struct OpusState {
     dec: opus1::OpusDecoder,
     next: usize,
     /// Сколько отсчётов выбросить из следующих декодированных (pre-skip, перемотка).
     skip: u64,
-    /// Сколько отсчётов клипа уже выдано (позиция декодера).
-    pos: u64,
     pcm: Vec<f32>,
 }
 
+/// Порция готового PCM за один вызов (20 мс при 48 кГц).
+const PCM_CHUNK: u64 = 960;
+
 impl Source {
-    /// Декодер, готовый выдавать звук с отсчёта `at` (без pre-skip).
+    /// Источник, готовый выдавать звук с отсчёта `at` (без pre-skip).
     fn new(clip: &Clip, at: u64) -> Result<Self, opus1::Error> {
         let at = at.min(clip.total);
-        let target = at + clip.pre_skip;
+        let Data::Opus { starts, pre_skip, .. } = &clip.data else {
+            return Ok(Self { pos: at, opus: None });
+        };
+        let target = at + pre_skip;
         let from = target.saturating_sub(clip.rate as u64 * PRE_ROLL_MS / 1000);
-        let next = clip.starts.partition_point(|&s| s <= from).saturating_sub(1);
-        let start = clip.starts.get(next).copied().unwrap_or(0);
+        let next = starts.partition_point(|&s| s <= from).saturating_sub(1);
+        let start = starts.get(next).copied().unwrap_or(0);
         let rate = if clip.rate == 24_000 { opus1::SampleRate::Hz24000 } else { opus1::SampleRate::Hz16000 };
-        Ok(Self {
+        let opus = OpusState {
             dec: opus1::OpusDecoder::new(rate, opus1::Channels::Mono)?,
             next,
             skip: target - start.min(target),
-            pos: at,
             pcm: vec![0.0; 5_760],
-        })
+        };
+        Ok(Self { pos: at, opus: Some(opus) })
     }
 
-    /// Декодировать следующий пакет и отдать его звук в `out`. `false` — клип кончился.
+    /// Выдать в `out` следующую порцию звука. `false` — клип кончился.
     fn decode_next(&mut self, clip: &Clip, mut out: impl FnMut(&[f32])) -> bool {
         if self.pos >= clip.total {
             return false;
         }
-        let Some(p) = clip.packets.get(self.next) else {
+        let (packets, o) = match (&clip.data, &mut self.opus) {
+            (Data::Pcm(pcm), _) => {
+                let end = (self.pos + PCM_CHUNK).min(clip.total);
+                out(&pcm[self.pos as usize..end as usize]);
+                self.pos = end;
+                return true;
+            }
+            (Data::Opus { packets, .. }, Some(o)) => (packets, o),
+            (Data::Opus { .. }, None) => return false,
+        };
+        let Some(p) = packets.get(o.next) else {
             self.pos = clip.total;
             return false;
         };
-        self.next += 1;
+        o.next += 1;
         // Битый пакет — маскировка его длины (как при потере пакета).
-        let cap = self.pcm.len();
-        let n = match self.dec.decode(p, cap, &mut self.pcm) {
+        let cap = o.pcm.len();
+        let n = match o.dec.decode(p, cap, &mut o.pcm) {
             Ok(n) => n,
             Err(_) => {
                 let lost = packet_samples(p).unwrap_or(960) * clip.rate as usize / OPUS_RATE as usize;
-                self.dec.decode(&[], lost, &mut self.pcm).unwrap_or(0)
+                o.dec.decode(&[], lost, &mut o.pcm).unwrap_or(0)
             }
         };
-        let drop = (self.skip.min(n as u64)) as usize;
-        self.skip -= drop as u64;
+        let drop = (o.skip.min(n as u64)) as usize;
+        o.skip -= drop as u64;
         let keep = ((n - drop) as u64).min(clip.total - self.pos) as usize;
         self.pos += keep as u64;
         if keep > 0 {
-            out(&self.pcm[drop..drop + keep]);
+            out(&o.pcm[drop..drop + keep]);
         }
         true
     }
@@ -262,6 +300,10 @@ impl Playback {
         self.played.min(self.clip.total as f64) as u64
     }
 
+    fn position_ms(&self) -> u32 {
+        (self.position() * 1000 / self.clip.rate as u64) as u32
+    }
+
     fn pop(&mut self) -> f32 {
         match self.ready.pop_front() {
             Some(s) => {
@@ -333,11 +375,17 @@ fn open_stream(shared: Arc<Shared>, rate: u32) -> anyhow::Result<Out> {
         let cfg = cpal::StreamConfig { channels: def.channels(), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
         dev.build_output_stream::<f32, _, _>(
             cfg,
-            move |out: &mut [f32], _| {
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 // Звуковой поток не ждёт: если состояние сейчас меняется — тишина на один буфер.
                 let ok = !shared.paused.load(Ordering::Relaxed)
                     && match shared.pb.try_lock().as_deref_mut() {
                         Ok(Some(pb)) => {
+                            // Часы — то, что звучит сейчас: начало этого буфера минус
+                            // задержка вывода (буфер уходит в динамики не сразу).
+                            let ts = info.timestamp();
+                            let lat = ts.playback.duration_since(ts.callback);
+                            let lat_ms = (lat.as_secs_f32() * 1000.0 * pb.tempo.max(1.0)) as u32;
+                            CLOCK.ms.store(pb.position_ms().saturating_sub(lat_ms), Ordering::Relaxed);
                             let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                             if !pb.fill(out, ch, volume) {
                                 shared.ended.store(true, Ordering::Relaxed);
@@ -372,9 +420,48 @@ fn open_stream(shared: Arc<Shared>, rate: u32) -> anyhow::Result<Out> {
 /// Какое сообщение играет.
 pub type Key = (i64, i32);
 
+/// Часы проигрывания: что играет и сколько мс его звука уже прозвучало.
+/// По ним идёт видео кружка (`round.rs`).
+struct Clock {
+    key: Mutex<Option<Key>>,
+    ms: AtomicU32,
+    /// Растёт при каждом старте и перемотке: видео перематывается следом.
+    seq: AtomicU32,
+    playing: AtomicBool,
+}
+
+static CLOCK: Clock =
+    Clock { key: Mutex::new(None), ms: AtomicU32::new(0), seq: AtomicU32::new(0), playing: AtomicBool::new(false) };
+
+/// Снимок часов.
+#[derive(Clone, Copy, Debug)]
+pub struct Now {
+    pub key: Option<Key>,
+    pub ms: u32,
+    pub seq: u32,
+    pub playing: bool,
+}
+
+pub fn clock() -> Now {
+    Now {
+        key: *CLOCK.key.lock().unwrap_or_else(|e| e.into_inner()),
+        ms: CLOCK.ms.load(Ordering::Relaxed),
+        seq: CLOCK.seq.load(Ordering::Relaxed),
+        playing: CLOCK.playing.load(Ordering::Relaxed),
+    }
+}
+
+fn clock_set(key: Option<Key>, ms: u32) {
+    *CLOCK.key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    CLOCK.ms.store(ms, Ordering::Relaxed);
+    CLOCK.seq.fetch_add(1, Ordering::Relaxed);
+}
+
 pub enum Cmd {
-    /// Играть файл с доли `at` (0..1).
+    /// Играть файл голосового (OGG Opus) с доли `at` (0..1).
     Play { key: Key, path: PathBuf, at: f32 },
+    /// Играть готовый звук (кружок) с доли `at`.
+    PlayClip { key: Key, clip: Arc<Clip>, at: f32 },
     Pause,
     Resume,
     /// Перемотать текущее на долю 0..1.
@@ -386,6 +473,7 @@ pub enum Cmd {
 
 /// Плеер голосовых: отдельный поток, команды не блокируют интерфейс.
 /// Состояние уходит в интерфейс событием [`Event::Voice`].
+#[derive(Clone)]
 pub struct Player {
     tx: mpsc::Sender<Cmd>,
 }
@@ -438,6 +526,20 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
+        // Голосовое: разобрать файл здесь же (десятки КБ, ~1 мс).
+        let cmd = match cmd {
+            Ok(Cmd::Play { key, path, at }) => {
+                let _span = crate::perf::Span::new("voice.open", key.1 as usize);
+                match std::fs::read(&path).ok().and_then(|d| Clip::parse(&d)) {
+                    Some(clip) => Ok(Cmd::PlayClip { key, clip: Arc::new(clip), at }),
+                    None => {
+                        sink.send(Event::Error("Не удалось прочитать голосовое сообщение".into()));
+                        continue;
+                    }
+                }
+            }
+            other => other,
+        };
         match cmd {
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if !playing => {
@@ -446,13 +548,8 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
                 continue;
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(Cmd::Play { key, path, at }) => {
-                let _span = crate::perf::Span::new("voice.open", key.1 as usize);
-                let clip = std::fs::read(&path).ok().and_then(|d| Clip::parse(&d)).map(Arc::new);
-                let Some(clip) = clip else {
-                    sink.send(Event::Error("Не удалось прочитать голосовое сообщение".into()));
-                    continue;
-                };
+            Ok(Cmd::Play { .. }) => {}
+            Ok(Cmd::PlayClip { key, clip, at }) => {
                 // Прежнее сообщение — на паузу (интерфейс покажет кнопку «играть»).
                 if let Some(prev) = cur.filter(|c| c.0 != key) {
                     report(&Some(prev), false, false);
@@ -479,6 +576,7 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
                 *shared.lock() = pb;
                 shared.ended.store(false, Ordering::Relaxed);
                 shared.paused.store(false, Ordering::Relaxed);
+                clock_set(Some(key), (at * 1000 / rate as u64) as u32);
                 cur = Some((key, dur_ms, rate));
             }
             Ok(Cmd::Pause) => shared.paused.store(true, Ordering::Relaxed),
@@ -499,6 +597,7 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
                 let mut g = shared.lock();
                 if let Some(pb) = g.take() {
                     let at = (pb.clip.total as f64 * frac.clamp(0.0, 1.0) as f64) as u64;
+                    clock_set(cur.map(|c| c.0), (at * 1000 / pb.clip.rate as u64) as u32);
                     *g = Playback::new(pb.clip.clone(), at, tempo, pb.step);
                     shared.ended.store(false, Ordering::Relaxed);
                 }
@@ -514,6 +613,7 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
                 shared.paused.store(true, Ordering::Relaxed);
                 *shared.lock() = None;
                 report(&cur, false, false);
+                clock_set(None, 0);
                 cur = None;
             }
         }
@@ -522,10 +622,12 @@ fn run(rx: mpsc::Receiver<Cmd>, sink: EventSink) {
             shared.paused.store(true, Ordering::Relaxed);
             report(&cur, false, true);
             *shared.lock() = None;
+            clock_set(None, 0);
             cur = None;
         }
         // На паузе звуковой поток стоит: WASAPI не будит процессор.
         let want = !shared.paused.load(Ordering::Relaxed);
+        CLOCK.playing.store(want && cur.is_some(), Ordering::Relaxed);
         if let Some(out) = &stream
             && want != running
         {

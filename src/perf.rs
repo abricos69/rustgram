@@ -184,6 +184,24 @@ pub fn cpu_ms() -> f64 {
     0.0
 }
 
+/// Процессорное время текущего потока, мс (по тактам, как [`cpu_ms`]).
+pub fn thread_cpu_ms() -> f64 {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn QueryThreadCycleTime(t: isize, cycles: *mut u64) -> i32;
+        }
+        let mut cycles = 0u64;
+        // SAFETY: псевдодескриптор текущего потока, вывод — одно 64-битное число.
+        if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) } != 0 {
+            return cycles as f64 / tsc_per_ms();
+        }
+    }
+    0.0
+}
+
 /// Частота счётчика тактов (TSC), тактов в мс. Меряется один раз за 50 мс.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn tsc_per_ms() -> f64 {

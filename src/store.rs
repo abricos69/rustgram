@@ -91,6 +91,8 @@ pub enum MediaKind {
     Call = 10,
     /// Видеостикер (WebM VP9 с прозрачностью): играет, как анимированный.
     VideoSticker = 11,
+    /// Видеосообщение-кружок (MP4 со звуком): `media_w` — длительность (с).
+    Round = 12,
 }
 
 impl MediaKind {
@@ -107,6 +109,7 @@ impl MediaKind {
             9 => Self::AnimatedSticker,
             10 => Self::Call,
             11 => Self::VideoSticker,
+            12 => Self::Round,
             _ => Self::None,
         }
     }
@@ -114,7 +117,13 @@ impl MediaKind {
     pub fn is_inline_image(self) -> bool {
         matches!(
             self,
-            Self::Photo | Self::Sticker | Self::AnimatedSticker | Self::VideoSticker | Self::Gif | Self::Video
+            Self::Photo
+                | Self::Sticker
+                | Self::AnimatedSticker
+                | Self::VideoSticker
+                | Self::Gif
+                | Self::Video
+                | Self::Round
         )
     }
     /// Стикер (статичный или анимированный): без «пузыря», размер до 180 px.
@@ -294,6 +303,18 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "BEGIN;
              ALTER TABLE chats ADD COLUMN photo_dc INTEGER NOT NULL DEFAULT 0;
              PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    if version < 3 {
+        // v3: кружки — отдельный вид. Раньше они хранились как видео с адресом
+        // превью; адрес сбрасывается (файл кружка — сам MP4), длительность
+        // берётся из подписи «Видеосообщение 0:12».
+        conn.execute_batch(
+            "BEGIN;
+             UPDATE messages SET media_kind = 12, media_w = 0, media_h = 0, media_loc = NULL
+                 WHERE media_kind = 2 AND media_desc LIKE 'Видеосообщение%';
+             PRAGMA user_version = 3;
              COMMIT;",
         )?;
     }
@@ -1026,7 +1047,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(ids(&s.search(None, "стар", 10)), vec![2, 1]);
         let v: i32 = s.db().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         // Повторное открытие не мигрирует второй раз.
         drop(s);
         let s = Store::open(&path).unwrap();

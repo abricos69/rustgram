@@ -110,6 +110,9 @@ so it under-reported light loads.
 | Memory for GIFs / binary size | **~5 MB** per 3-second 320×240 GIF in the frame cache, plus ~14 MB once Media Foundation is loaded / **+80 KB** |
 | Render a video sticker once (WebM VP9 + alpha, 512×512, 60 frames → 180 px) | **120–180 ms** in the background, one sticker at a time; ~0.6 MB of frames. The animation cache is shared by all chats, so going back to a chat does not render its stickers again |
 | Binary size for video stickers | **+0.56 MB** (`vp9dec`) instead of libvpx and its configure/nasm build |
+| Start a round video (decode all of its audio, open the video) | **40–50 ms** on the round thread; its first frame as the preview **~17–20 ms** |
+| CPU while a round video plays at 1× | **7–8% of one core** in total: the H.264 decoder ~3%, the round thread (composing frames) ~2%, the UI thread ~2.5–3% (one 240 px blit 30 times a second, was 5.5% with Slint clipping and drawing the ring), audio ~0.5% |
+| Memory while a round video plays / binary size | **+19 MB** while playing (decoders; most of it is freed when it stops) / **+0.24 MB** — a second `fast_image_resize` call with another pixel format cost +1.7 MB of code, so frames are scaled by our own 40-line bilinear filter |
 
 | Item | How | Status |
 |---|---|---|
@@ -122,7 +125,7 @@ so it under-reported light loads.
 | **GIFs (MP4 H.264/HEVC)** | **Media Foundation** ⚙️ through the `windows` crate (already in the tree via `cpal`): no DLLs, no FFmpeg. The Windows video processor scales straight to display size and outputs NV12; sources above 720p decode on the GPU (D3D11/DXVA — 8× less CPU than software at 720p), smaller ones in software (faster wall time). Each GIF is decoded **once** into the shared frame cache (NV12 + LZ4, 1.5 bytes per pixel, 32 MB cap per clip — longer clips drop frames), then plays through the 30 fps animation ticker like a sticker; NV12 → RGB with `yuvutils-rs` 🦀 (AVX2). Loads and plays by visibility; "Play GIFs automatically" can be turned off. Windows N editions lack the codec — suggest the Media Feature Pack there | ✅ |
 | Videos in the feed | A preview from the message itself (stripped thumbnail, then the ~320 px JPEG thumbnail through the image loader — the video file is not downloaded) with ▶ and the duration. A click downloads the file and opens it in the system player until in-app playback with sound arrives with the media viewer | ✅ |
 | **Voice messages** | `ogg` 🦀 → **`opus1`** 🦀 → `wsola` 🦀 (pitch-preserving 1.5×/2×) → `cpal` 🦀 (WASAPI). The file (tens of KB) is split into Opus packets in memory and decoded inside the audio callback 20 ms at a time — decoded audio is never stored, seeking jumps to a packet. Each clip decodes at its own bandwidth (16/24 kHz, from the packets' TOC byte) and Windows resamples it (`AUTOCONVERTPCM`, default-quality SRC), so no `rubato`. The waveform comes from `DocumentAttributeAudio.waveform` (5-bit samples) without downloading the file; the file downloads on the first click from the stored location. The audio device is open only while playing (+5 s after a pause). The next voice message plays automatically; "listened" is sent only outside ghost mode. `opus-decoder` was rejected: it computes the CELT FFT as an O(N²) DFT and runs 185× slower | ✅ |
-| Round video messages | Same video engine; circular clipping in Slint; audio through the same `cpal` output | ⏳ M |
+| **Round video messages** | The MP4 (1–3 MB) downloads with the "load photos automatically" setting; its first frame is the preview. A click plays it in place. **Audio**: Media Foundation decodes the whole AAC track at once, straight to 24 kHz mono (the Source Reader's built-in Windows resampler), and hands it to the voice-message player — output, pause and pitch-preserving 1.5×/2× come for free. **Video**: decoded frame by frame (no frame cache — rounds last up to a minute), NV12 straight from the H.264 decoder (no Windows video processor: in real time it cost ~0.4 ms of CPU per frame and +13 MB), and each frame is shown when the **audio clock** reaches it (the playback position minus the output latency reported by WASAPI). Pause, seeking and speed-up therefore apply to the picture automatically and cannot drift. The round thread composes the whole frame: its own bilinear downscale, the circle with an anti-aliased edge and the progress ring — Slint just blits it 1:1 (a rounded clip plus a vector arc cost ~1 ms of UI-thread time per frame in the software renderer). The next voice or round message plays automatically. Rejected: GPU decoding (half the CPU, but +50 MB of RAM for D3D11), `MF_LOW_LATENCY` (saves ~9 MB, but returns B-frame streams in decode order) | ✅ |
 | Albums | `grouped_id` is already stored. Mosaic layout following Telegram's algorithm; stripped thumbnails while photos load | ⏳ M |
 | Media viewer | Wheel zoom: above 1× the full-resolution image decodes in the background. Neighbouring ±1 items are pre-decoded, so paging is instant. Video with sound: streaming GPU decode (no frame cache — videos are long) and the voice-message audio output | ⏳ L |
 | Voice recording (optional) | `cpal` capture + Opus encoding. There is no pure-Rust encoder on par with libopus, so this needs libopus ⚙️ | ⏳ M |
@@ -199,6 +202,7 @@ so it under-reported light loads.
 | Lottie (TGS) | ThorVG (`thorvg-sys`) | ⚙️ ✅ |
 | VP9 + alpha (video stickers) | own WebM reader + vp9dec | 🦀 ✅ |
 | H.264 / HEVC (GIFs, video, round messages) | Media Foundation (`windows` crate) + yuvutils-rs | ⚙️ system + 🦀 ✅ |
+| AAC (round messages) | Media Foundation, resampled to 24 kHz mono by Windows | ⚙️ system ✅ |
 | Opus (voice) | ogg + opus1 | 🦀 ✅ |
 | Audio | cpal + wsola (resampling by Windows) | 🦀 ✅ |
 | SVG (wallpapers) | resvg inside Slint | 🦀 |
@@ -214,7 +218,7 @@ exists, ThorVG goes away.
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. ~~Animation engine → TGS → voice → GIF and video previews → WebM stickers~~ ✅ → round videos → albums → media viewer.
+2. ~~Animation engine → TGS → voice → GIF and video previews → WebM stickers → round videos~~ ✅ → albums → media viewer.
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 
