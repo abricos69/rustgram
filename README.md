@@ -32,6 +32,8 @@ and adds the privacy features power users actually want.
   an entire conversation into the local database for instant offline search.
 - ✅ **Read everything** — all chats, groups, channels, mentions and reactions with a single click
   (toolbar or tray menu).
+- ❤️ **Reactions** — under every message with counts; set or remove yours with a click or from the quick
+  panel that appears on hover (paid reactions are never sent by accident).
 - ✍️ **Formatting like in Telegram** — bold, italic, underline, strikethrough, code and code blocks, quotes,
   spoilers, clickable links, mentions, hashtags and bot commands.
 - 😀 **Telegram-style emoji**, stickers and saved GIFs in a side panel; **animated (TGS) and video (WebM)
@@ -84,7 +86,7 @@ Voice messages decode at **~1000× real time** and are played straight from the 
 decoded audio is never kept in memory, and the audio device is only open while something is playing.
 
 Performance work is ongoing — see the [roadmap](docs/ROADMAP.md) for the speed budgets
-and what comes next (reactions, pinned messages, channels, custom emoji).
+and what comes next (pinned messages, channels, custom emoji).
 
 ## Getting started
 
@@ -175,6 +177,7 @@ src/
   anim.rs     — animated stickers: ThorVG rendering, LZ4 frame cache
   album.rs    — album mosaic layout (Telegram's algorithm)
   format.rs   — message formatting: Telegram entities → blocks of Slint StyledText
+  reactions.rs — message reactions: storage, counts, setting your own
   audio.rs    — voice messages: Ogg Opus decoding, WSOLA time-stretch, WASAPI output
   video.rs    — GIFs: Media Foundation decoding to NV12 frames; frame-by-frame video streams
   player.rs   — video with sound (round messages, the media viewer): frames on the audio clock

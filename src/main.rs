@@ -18,6 +18,7 @@ mod format;
 mod loader;
 mod perf;
 mod player;
+mod reactions;
 mod session;
 mod store;
 mod thumb;

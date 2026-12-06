@@ -2,7 +2,7 @@
 // Шапка и поле ввода — плавающие «капсулы» поверх фона с точками.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, App, MessageItem, AlbumCell, Seg, TextBlock, TextPiece } from "globals.slint";
+import { Theme, App, MessageItem, AlbumCell, Seg, TextBlock, TextPiece, ReactionChip } from "globals.slint";
 import { IconButton, Avatar } from "widgets.slint";
 
 component MediaRow inherits Rectangle {
@@ -391,6 +391,49 @@ component VoiceRow inherits Rectangle {
 }
 
 /// Слово или эмодзи-картинка внутри текста сообщения.
+/// Реакции сообщения: эмодзи и число; своя подсвечена, щелчок — поставить или снять.
+component ReactionsRow inherits FlexboxLayout {
+    in property <MessageItem> m;
+    preferred-width: root.m.reactions-w;
+    spacing-horizontal: 6px;
+    spacing-vertical: 6px;
+    for r in root.m.reactions: Rectangle {
+        height: 28px;
+        width: chip.preferred-width + 18px;
+        border-radius: 14px;
+        background: r.chosen ? (root.m.out ? #ffffff : Theme.accent-strong)
+            : (root.m.out ? #ffffff2e : Theme.accent-strong.with-alpha(0.2));
+        chip := HorizontalLayout {
+            x: 9px;
+            spacing: 5px;
+            if r.loaded: VerticalLayout {
+                alignment: center;
+                Image {
+                    source: r.img;
+                    width: 18px;
+                    height: 18px;
+                }
+            }
+            if !r.loaded: Text {
+                text: r.emoji;
+                font-size: 15px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: r.count;
+                color: r.chosen && root.m.out ? Theme.bubble-out : Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.react(root.m.id, r.key); }
+        }
+    }
+}
+
 /// Слово строки с эмодзи: картинка, простой текст или текст со стилем.
 component SegView inherits HorizontalLayout {
     in property <Seg> seg;
@@ -703,7 +746,20 @@ component Bubble inherits VerticalLayout {
         }
     }
 
-    if !root.m.service: HorizontalLayout {
+    // Реакции под картинкой, стикером, кружком или крупными эмодзи — вне «пузыря».
+    private property <bool> outside: root.img-only || root.m.jumbo;
+
+    // Вся строка — область наведения: кнопка реакции видна, пока курсор над
+    // сообщением или над ней самой (вложенные элементы наведение не сбрасывают).
+    if !root.m.service: row-ta := TouchArea {
+        init => {
+            if App.demo-quick-for == root.m.id {
+                quick.show();
+            }
+        }
+        VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
         alignment: root.m.out ? end : start;
         bubble := Rectangle {
             max-width: root.bubble-max;
@@ -975,6 +1031,8 @@ component Bubble inherits VerticalLayout {
 
                     if root.m.text != "": RichText { m: root.m; }
 
+                    if root.m.has-reactions && !root.outside: ReactionsRow { m: root.m; }
+
                     Meta { m: root.m; }
                 }
                 }
@@ -982,6 +1040,67 @@ component Bubble inherits VerticalLayout {
                 if root.m.spoiler: TouchArea {
                     mouse-cursor: pointer;
                     clicked => { App.reveal-spoiler(root.m.id); }
+                }
+            }
+        }
+        }
+        if root.m.has-reactions && root.outside: HorizontalLayout {
+            alignment: root.m.out ? end : start;
+            ReactionsRow { m: root.m; }
+        }
+        }
+
+        // Кнопка реакции рядом с «пузырём»: панель быстрых реакций.
+        if row-ta.has-hover && !App.open-read-only && !root.m.deleted: Rectangle {
+            x: root.m.out ? bubble.x - self.width - 6px : bubble.x + bubble.width + 6px;
+            y: bubble.y + bubble.height - self.height;
+            width: 30px;
+            height: 30px;
+            border-radius: 15px;
+            background: react-ta.has-hover ? Theme.accent-strong : Theme.surface.with-alpha(0.9);
+            Image {
+                source: @image-url("icons/tg/smile.svg");
+                width: 18px;
+                colorize: white;
+            }
+            react-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { quick.show(); }
+            }
+        }
+        quick := PopupWindow {
+            x: root.m.out ? Math.max(0px, bubble.x + bubble.width - self.width) : bubble.x;
+            y: bubble.y - self.height - 6px;
+            width: 6 * 40px + 16px;
+            height: Math.ceil(App.quick-reactions.length / 6) * 40px + 16px;
+            Rectangle {
+                background: Theme.surface;
+                border-radius: 14px;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: #00000090;
+                for r[i] in App.quick-reactions: Rectangle {
+                    x: 8px + Math.mod(i, 6) * 40px;
+                    y: 8px + Math.floor(i / 6) * 40px;
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 10px;
+                    background: q-ta.has-hover ? #ffffff1f : transparent;
+                    if r.loaded: Image {
+                        source: r.img;
+                        width: 28px;
+                        height: 28px;
+                    }
+                    if !r.loaded: Text {
+                        text: r.emoji;
+                        font-size: 22px;
+                    }
+                    q-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            App.react(root.m.id, r.key);
+                            quick.close();
+                        }
+                    }
                 }
             }
         }

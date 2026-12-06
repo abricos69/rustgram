@@ -195,7 +195,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(ALBUMS, 10).is_none_or(|m| m.media_w != 640) {
             store.upsert_chats(&[seed_albums(store)]);
         }
-        if store.get_message(FORMAT, 2).is_none() {
+        if store.get_message(FORMAT, 2).is_none_or(|m| m.reactions.is_empty()) {
             store.upsert_chats(&[seed_format(store)]);
         }
         if store.get_message(STICKERS, 10).is_none() {
@@ -390,6 +390,9 @@ fn seed_rounds(store: &Store) -> ChatRow {
         let mut m = msg(ROUNDS, id, out, if out { "Вы" } else { "Кружки" }, 900 - id as i64 * 30, "");
         m.media_kind = MediaKind::Round;
         m.media_desc = "Видеосообщение 0:11".into();
+        if id == 2 {
+            m.reactions = crate::reactions::from_list(&[("👏", 2, false)]);
+        }
         m.media_w = 11;
         m.media_size = DEMO_ROUND.len() as i64;
         let path = crate::tg::media_cache_path(ROUNDS, id, MediaKind::Round);
@@ -431,6 +434,10 @@ fn seed_albums(store: &Store) -> ChatRow {
     for &(id, out, group, (w, h), video, text) in items {
         let mut m = msg(ALBUMS, id, out, if out { "Вы" } else { "Альбомы" }, 900 - id as i64 * 20, text);
         m.grouped_id = group;
+        // Реакции под альбомом без подписи — вне «пузыря».
+        if id == 2 {
+            m.reactions = crate::reactions::from_list(&[("🔥", 4, false), ("🥰", 2, true)]);
+        }
         m.media_w = w as i32;
         m.media_h = h as i32;
         m.media_kind = if video { MediaKind::Video } else { MediaKind::Photo };
@@ -506,6 +513,13 @@ fn seed_format(store: &Store) -> ChatRow {
     for (id, out, text, ents) in items {
         let mut m = msg(FORMAT, id, out, if out { "Вы" } else { "Форматирование" }, 900 - id as i64 * 20, text);
         m.entities = crate::format::pack(&ents);
+        // Реакции: в «пузыре» под текстом; своя — подсвечена.
+        m.reactions = match id {
+            2 => crate::reactions::from_list(&[("👍", 5, false), ("🔥", 2, true), ("🎉", 1, false)]),
+            3 => crate::reactions::from_list(&[("❤", 1_234, false)]),
+            7 => crate::reactions::from_list(&[("😁", 3, false), ("🤯", 1, false)]),
+            _ => Vec::new(),
+        };
         msgs.push(m);
     }
     store.upsert_messages(&msgs, false);

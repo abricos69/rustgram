@@ -88,6 +88,17 @@ export struct RichLine {
     w: length,
 }
 
+// Реакция под сообщением (или в панели быстрых реакций): эмодзи и число;
+// своя — подсвечена. Ключ — что отправить серверу.
+export struct ReactionChip {
+    key: string,
+    emoji: string,
+    img: image,
+    loaded: bool,
+    count: string,
+    chosen: bool,
+}
+
 // Ячейка альбома: снимок или видео; координаты — внутри альбома.
 export struct AlbumCell {
     id: int,
@@ -159,6 +170,10 @@ export struct MessageItem {
     formatted: bool,
     blocks: [TextBlock],
     spoiler: bool,
+    // Реакции и оценка ширины их ряда без переносов.
+    has-reactions: bool,
+    reactions: [ReactionChip],
+    reactions-w: length,
     // Альбом: несколько фото и видео одной строкой (мозаика по алгоритму Telegram).
     is-album: bool,
     album: [AlbumCell],
@@ -417,6 +432,11 @@ export global App {
     // Ссылка в тексте сообщения (адрес, @упоминание, #хэштег, /команда).
     callback text-link(string);
     callback reveal-spoiler(int);
+    // Поставить или снять свою реакцию; быстрые реакции для панели при наведении.
+    callback react(int, string);
+    in property <[ReactionChip]> quick-reactions;
+    // Демо (снимок): открыть панель быстрых реакций у этого сообщения.
+    in property <int> demo-quick-for;
     // Строка поиска по чату (хэштег из текста подставляется сюда).
     in-out property <string> search-query;
     callback viewer-forward();

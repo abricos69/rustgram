@@ -67,6 +67,10 @@ pub enum Cmd {
     LoadVideo { chat: i64, id: i32 },
     /// Упоминание @name в тексте: найти, чей это чат.
     ResolveUsername(String),
+    /// Поставить свою реакцию (ключ из `reactions.rs`) или снять (`None`).
+    React { chat: i64, id: i32, key: Option<String> },
+    /// Быстрые реакции (доступные аккаунту, по порядку Telegram).
+    LoadQuickReactions,
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
@@ -146,6 +150,10 @@ pub enum Event {
     ViewerFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgb8Pixel>, pos_ms: u32, dur_ms: u32 },
     /// Ход скачивания видео, байты.
     MediaProgress { chat: i64, id: i32, done: u64, total: u64 },
+    /// Реакции сообщения изменились (`blob` — см. `reactions.rs`).
+    Reactions { chat: i64, id: i32, blob: Vec<u8> },
+    /// Быстрые реакции: эмодзи по порядку.
+    QuickReactions(Vec<String>),
     /// Чат по упоминанию в тексте найден (откроется, если он есть в списке).
     OpenPeer { chat: i64, name: String },
     /// Видео скачано (`None` — не удалось).
@@ -906,6 +914,8 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
         Cmd::LoadFull { chat, id, max } => load_full(&ctx, chat, id, max).await,
         Cmd::LoadVideo { chat, id } => load_video(&ctx, chat, id).await,
+        Cmd::React { chat, id, key } => react(&ctx, chat, id, key).await,
+        Cmd::LoadQuickReactions => load_quick_reactions(&ctx).await,
         Cmd::ResolveUsername(name) => match ctx.client.resolve_username(&name).await {
             Ok(Some(peer)) => ctx.sink.send(Event::OpenPeer { chat: peer.id().bot_api_dialog_id_unchecked(), name }),
             Ok(None) => ctx.sink.send(Event::Error(format!("@{name} не найден"))),
@@ -1430,6 +1440,10 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         tl::enums::Message::Message(r) if !service => crate::format::pack(r.entities.as_deref().unwrap_or_default()),
         _ => Vec::new(),
     };
+    let reactions = match &m.raw {
+        tl::enums::Message::Message(r) => r.reactions.as_ref().map(crate::reactions::pack).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     // У фото — ещё адрес полного размера для просмотрщика.
     let full_loc = match m.media() {
         Some(Media::Photo(p)) => full_photo_loc(&p),
@@ -1466,6 +1480,7 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         media_loc,
         full_loc,
         entities,
+        reactions,
     }
 }
 
@@ -2554,6 +2569,73 @@ async fn fetch_full(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
     None
 }
 
+/// Поставить или снять свою реакцию. Ответ сервера — новые реакции сообщения
+/// (`send_reactions` у grammers его выбрасывает, поэтому запрос — свой).
+async fn react(ctx: &Ctx, chat: i64, id: i32, key: Option<String>) {
+    let res = async {
+        let peer = ctx.peer_ref(chat).await?;
+        let reaction = key.as_deref().and_then(crate::reactions::reaction_of).into_iter().collect();
+        let updates = ctx
+            .client
+            .invoke(&tl::functions::messages::SendReaction {
+                big: false,
+                add_to_recent: true,
+                peer: peer.into(),
+                msg_id: id,
+                reaction: Some(reaction),
+            })
+            .await?;
+        let list = match updates {
+            tl::enums::Updates::Updates(u) => u.updates,
+            tl::enums::Updates::Combined(u) => u.updates,
+            tl::enums::Updates::UpdateShort(u) => vec![u.update],
+            _ => Vec::new(),
+        };
+        for u in &list {
+            if matches!(u, tl::enums::Update::MessageReactions(_)) {
+                on_raw(ctx, u).await;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = res {
+        ctx.sink.error("Реакция", e);
+        // Вернуть ленте настоящие реакции вместо поставленной локально.
+        if let Some(m) = ctx.store.get_message(chat, id) {
+            ctx.sink.send(Event::Reactions { chat, id, blob: m.reactions });
+        }
+    }
+}
+
+/// Быстрые реакции: доступные аккаунту обычные эмодзи по порядку Telegram.
+/// Список кэшируется в базе по `hash` — сервер шлёт его заново, только если он изменился.
+async fn load_quick_reactions(ctx: &Ctx) {
+    let cached = ctx.store.kv_get("quick_reactions").unwrap_or_default();
+    let hash = ctx.store.kv_get("quick_reactions_hash").and_then(|h| h.parse().ok()).unwrap_or(0);
+    let list: Vec<String> = match ctx.client.invoke(&tl::functions::messages::GetAvailableReactions { hash }).await {
+        Ok(tl::enums::messages::AvailableReactions::Reactions(r)) => {
+            let list: Vec<String> = r
+                .reactions
+                .into_iter()
+                .filter_map(|a| {
+                    let tl::enums::AvailableReaction::Reaction(a) = a;
+                    (!a.inactive && !a.premium).then_some(a.reaction)
+                })
+                .collect();
+            ctx.store.kv_set("quick_reactions", &list.join("\n"));
+            ctx.store.kv_set("quick_reactions_hash", &r.hash.to_string());
+            list
+        }
+        Ok(tl::enums::messages::AvailableReactions::NotModified) | Err(_) => {
+            cached.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect()
+        }
+    };
+    if !list.is_empty() {
+        ctx.sink.send(Event::QuickReactions(list));
+    }
+}
+
 /// Видео для просмотрщика в кэше медиа.
 pub fn video_file_path(chat: i64, id: i32) -> PathBuf {
     config::media_dir().join(format!("{chat}_{id}.mp4"))
@@ -2898,6 +2980,13 @@ pub fn status_text(status: &tl::enums::UserStatus) -> String {
 async fn on_raw(ctx: &Ctx, u: &tl::enums::Update) {
     use tl::enums::Update as U;
     match u {
+        U::MessageReactions(r) => {
+            let chat = PeerId::from(&r.peer).bot_api_dialog_id().unwrap_or(ctx.me());
+            let old = ctx.store.get_message(chat, r.msg_id).map(|m| m.reactions).unwrap_or_default();
+            let blob = crate::reactions::merge(&old, &r.reactions);
+            ctx.store.set_reactions(chat, r.msg_id, &blob);
+            ctx.sink.send(Event::Reactions { chat, id: r.msg_id, blob });
+        }
         U::ReadHistoryInbox(r) => {
             let chat = PeerId::from(&r.peer).bot_api_dialog_id().unwrap_or(ctx.me());
             let (max, left) = (r.max_id, r.still_unread_count);

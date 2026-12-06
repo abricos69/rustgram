@@ -16,7 +16,7 @@ use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
 use crate::tg::{self, AuthState, Cmd, Event, EventSink, Folder, HistoryMode, TgHandle};
 use crate::emoji::{self, EmojiLoader};
 use crate::{
-    AlbumCell, App, AppWindow, ChatItem, TextBlock, TextPiece, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
+    AlbumCell, App, AppWindow, ChatItem, ReactionChip, TextBlock, TextPiece, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
     RichLine, SearchItem, Seg, Tray, VersionItem,
 };
 
@@ -230,6 +230,18 @@ fn voice_secs(m: &MsgRow) -> u32 {
         (Some(mm), Some(ss)) => mm * 60 + ss,
         _ => 0,
     }
+}
+
+/// Быстрые реакции, пока список аккаунта не пришёл (порядок — как у Telegram).
+const QUICK_DEFAULT: [&str; 12] = ["👍", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🎉", "🙏", "👌"];
+/// Сколько реакций в панели (два ряда по шесть).
+const QUICK_COUNT: usize = 12;
+/// «Сообщение», которое ждёт картинки эмодзи панели быстрых реакций.
+const QUICK_KEY: (i64, i32) = (0, -1);
+
+/// Ширина ряда реакций без переносов (для ширины «пузыря»).
+fn reactions_width(chips: &[ReactionChip]) -> f32 {
+    chips.iter().map(|c| 18.0 + 18.0 + 5.0 + text_width(&c.count) + 6.0).sum::<f32>()
 }
 
 /// Текст показывается блоками: есть форматирование или эмодзи-картинки.
@@ -573,6 +585,9 @@ struct Ui {
     listened: HashSet<(i64, i32)>,
     /// Сообщения, где открыли спойлеры.
     revealed: HashSet<(i64, i32)>,
+    /// Быстрые реакции (эмодзи по порядку Telegram) и запрошен ли их список.
+    quick_reactions: Vec<String>,
+    quick_requested: bool,
     /// Размытые превью фото открытого чата (декодируются из байтов самого сообщения).
     thumbs: RefCell<HashMap<i32, Image>>,
     image_requested: HashSet<(i64, i32)>,
@@ -795,6 +810,8 @@ pub fn setup(
         voice_tempo: 1.0,
         listened: HashSet::new(),
         revealed: HashSet::new(),
+        quick_reactions: Vec::new(),
+        quick_requested: false,
         thumbs: RefCell::new(HashMap::new()),
         image_requested: HashSet::new(),
         downloading: HashSet::new(),
@@ -1321,6 +1338,7 @@ fn register_callbacks(app: &App<'_>) {
     cb!(on_viewer_seek, |u, frac| u.viewer_seek(frac));
     cb!(on_text_link, |u, url| u.text_link(&url));
     cb!(on_reveal_spoiler, |u, id| u.reveal_spoiler(id));
+    cb!(on_react, |u, id, key| u.react(id, key.to_string()));
     cb!(on_window_minimized, |u, m| {
         u.minimized = m;
         u.tg.send(Cmd::SetActive(u.visible && !m));
@@ -1373,6 +1391,11 @@ impl Ui {
             "rounds" => self.demo_open(demo::ROUNDS),
             "albums" => self.demo_open(demo::ALBUMS),
             "formatting" => self.demo_open(demo::FORMAT),
+            // Реакции: в «пузыре», вне его (альбом) и открытая панель быстрых реакций.
+            "reactions" => {
+                self.app().set_demo_quick_for(2);
+                self.demo_open(demo::FORMAT);
+            }
             // То же с открытым спойлером.
             "formatting-open" => {
                 self.demo_open(demo::FORMAT);
@@ -1587,6 +1610,8 @@ impl Ui {
             Event::MediaProgress { chat, id, done, total } => self.on_media_progress(chat, id, done, total),
             Event::VideoFile { chat, id, path } => self.on_video_file(chat, id, path),
             Event::OpenPeer { chat, name } => self.open_peer(chat, name),
+            Event::Reactions { chat, id, blob } => self.on_reactions(chat, id, blob),
+            Event::QuickReactions(list) => self.set_quick_reactions(list),
             Event::VoiceFile { chat, id, path } => {
                 if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
                     self.refresh_row(id);
@@ -2097,6 +2122,14 @@ impl Ui {
     }
 
     fn open_chat(&mut self, id: i64, at: Option<i32>) {
+        // Быстрые реакции: сразу — обычный набор, список аккаунта — один раз с сервера.
+        if !self.quick_requested {
+            self.quick_requested = true;
+            self.set_quick_reactions(QUICK_DEFAULT.iter().map(|e| e.to_string()).collect());
+            if !self.demo {
+                self.tg.send(Cmd::LoadQuickReactions);
+            }
+        }
         if self.open == Some(id) {
             match at {
                 Some(msg) => self.goto_message(msg),
@@ -2184,6 +2217,7 @@ impl Ui {
         // эмодзи-картинками — блоками (StyledText по абзацам).
         let lines = if jumbo { self.rich_lines(caption, true) } else { None };
         let (blocks, spoiler) = if !jumbo && needs_blocks(caption) { self.text_blocks(caption) } else { (Vec::new(), false) };
+        let chips = self.reaction_chips(m);
         let show_sender = is_group
             && !m.out
             && !m.service
@@ -2294,6 +2328,7 @@ impl Ui {
             read,
             highlight: self.highlight.is_some_and(|(h, _)| h == m.id || members.iter().any(|x| x.id == h)),
             compact: !jumbo
+                && m.reactions.is_empty()
                 && m.media_kind == MediaKind::None
                 && m.reply_to == 0
                 && m.fwd_from.is_empty()
@@ -2309,6 +2344,9 @@ impl Ui {
             formatted: !blocks.is_empty(),
             blocks: ModelRc::new(VecModel::from(blocks)),
             spoiler,
+            has_reactions: !chips.is_empty(),
+            reactions_w: reactions_width(&chips),
+            reactions: ModelRc::new(VecModel::from(chips)),
             jumbo,
         }
     }
@@ -3583,7 +3621,9 @@ impl Ui {
         }
         let waiting = self.emoji_wait.borrow_mut().remove(&(e, size)).unwrap_or_default();
         for (chat, id) in waiting {
-            if self.open == Some(chat) {
+            if (chat, id) == QUICK_KEY {
+                self.refresh_quick_reactions();
+            } else if self.open == Some(chat) {
                 self.refresh_row(id);
             }
         }
@@ -3770,6 +3810,75 @@ impl Ui {
             let who = if name.is_empty() { "Этот чат".to_string() } else { format!("@{name}") };
             self.toast(format!("{who} — не в списке ваших чатов"), false);
         }
+    }
+
+    /// Реакции сообщения для ленты.
+    fn reaction_chips(&self, m: &MsgRow) -> Vec<ReactionChip> {
+        crate::reactions::chips(&m.reactions)
+            .into_iter()
+            .map(|c| {
+                let img = c.key.starts_with("e:").then(|| self.emoji_image(&c.emoji, emoji::SMALL, (m.chat_id, m.id))).flatten();
+                ReactionChip {
+                    key: ss(&c.key),
+                    emoji: ss(&c.emoji),
+                    loaded: img.is_some(),
+                    img: img.unwrap_or_default(),
+                    count: ss(crate::reactions::short_count(c.count)),
+                    chosen: c.chosen,
+                }
+            })
+            .collect()
+    }
+
+    /// Поставить или снять свою реакцию: в ленте — сразу, сервер потом уточнит счётчики.
+    fn react(&mut self, id: i32, key: String) {
+        let Some(chat) = self.open else { return };
+        if key == "paid" {
+            // Платные реакции — это звёзды, то есть деньги: только в официальном приложении.
+            return self.toast("Платные реакции ставятся в официальном приложении", false);
+        }
+        let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return };
+        let Some((blob, send)) = crate::reactions::toggle(&self.msgs[i].reactions, &key) else { return };
+        self.msgs[i].reactions = blob;
+        self.refresh_row(id);
+        if !self.demo {
+            self.tg.send(Cmd::React { chat, id, key: send.map(|_| key) });
+        }
+    }
+
+    fn on_reactions(&mut self, chat: i64, id: i32, blob: Vec<u8>) {
+        if self.open != Some(chat) {
+            return;
+        }
+        if let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) {
+            self.msgs[i].reactions = blob;
+            self.refresh_row(id);
+        }
+    }
+
+    fn set_quick_reactions(&mut self, list: Vec<String>) {
+        self.quick_reactions = list;
+        self.refresh_quick_reactions();
+    }
+
+    /// Панель быстрых реакций (картинки, которые ещё грузятся, — потом обновят её).
+    fn refresh_quick_reactions(&self) {
+        let chips: Vec<ReactionChip> = self
+            .quick_reactions
+            .iter()
+            .take(QUICK_COUNT)
+            .map(|e| {
+                let img = self.emoji_image(e, emoji::BIG, QUICK_KEY);
+                ReactionChip {
+                    key: ss(format!("e:{e}")),
+                    emoji: ss(e),
+                    loaded: img.is_some(),
+                    img: img.unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        self.app().set_quick_reactions(ModelRc::new(VecModel::from(chips)));
     }
 
     /// Открыть спойлеры сообщения.
