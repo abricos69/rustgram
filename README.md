@@ -45,7 +45,8 @@ and adds the privacy features power users actually want.
   and every photo is decoded only at the size of its cell.
 - 🔍 **Media viewer** — page through every photo and video of a chat with ←/→; the full-size photo is decoded
   at the size of your window and its neighbours in advance, so paging is instant; wheel zoom with
-  full resolution on demand, drag to pan.
+  full resolution on demand, drag to pan. **Videos play right in the viewer with sound** — seeking,
+  1.5× / 2× speed, download progress; long videos are streamed, not loaded into memory.
 - 👤 Contact profile panel, Telegram folders and archive,
   server-side and local search (including deleted messages), reply / edit / delete / forward / copy,
   file and photo sending, downloads, Windows notifications, tray icon, drafts,
@@ -137,7 +138,6 @@ online before the client sends the offline status.
 - A deleted message can only be shown if the client received it before deletion
   (it was running or had seen that chat earlier).
 - Secret chats and calls are not supported (grammers doesn't implement them).
-- Videos open in the system player for now (in-app playback with sound comes with the media viewer).
 - Voice and round video messages stop when you switch to another chat (there is no mini player yet).
 - New accounts can only be registered in the official app.
 
@@ -174,7 +174,7 @@ src/
   album.rs    — album mosaic layout (Telegram's algorithm)
   audio.rs    — voice messages: Ogg Opus decoding, WSOLA time-stretch, WASAPI output
   video.rs    — GIFs: Media Foundation decoding to NV12 frames; frame-by-frame video streams
-  round.rs    — round video messages: AAC audio via Media Foundation, video frames on the audio clock
+  player.rs   — video with sound (round messages, the media viewer): frames on the audio clock
   webm.rs     — video stickers: WebM reader, VP9 + alpha decoding (vp9dec)
   background.rs — window background pre-rendered per window size
   cache.rs    — SQLite cache for small files (emoji, avatars)

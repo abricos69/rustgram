@@ -149,7 +149,7 @@ pub fn startup() -> bool {
 }
 
 /// Видеочип для декодирования (создаётся при первом большом видео).
-enum Hw {
+pub enum Hw {
     Untried,
     Ready(IMFDXGIDeviceManager),
     Unavailable,
@@ -422,16 +422,29 @@ impl Stream {
     /// Перейти к `ms`: Media Foundation встаёт на ближайший ключевой кадр до
     /// этого места, кадры до `ms` пропускает вызывающий.
     pub fn seek(&mut self, ms: u32) -> windows::core::Result<()> {
-        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-        use windows::Win32::System::Variant::VT_I8;
-        let mut pos = PROPVARIANT::default();
-        // SAFETY: PROPVARIANT типа VT_I8 — время в единицах по 100 нс.
-        unsafe {
-            let v = &mut pos.Anonymous.Anonymous;
-            v.vt = VT_I8;
-            v.Anonymous.hVal = ms as i64 * 10_000;
-            self.reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pos)
-        }
+        seek_reader(&self.reader, ms)
+    }
+
+    /// Видео в просмотрщике: кадры `w`×`h` (вписаны в окно) от видеопроцессора
+    /// Windows; источники больше 720p декодирует видеочип — программно кадр
+    /// 1080p стоит в разы больше процессора.
+    pub fn open_fit(path: &Path, w: u32, h: u32, hw: &mut Hw) -> windows::core::Result<Stream> {
+        let probe = open(path, None)?;
+        let n = native(&probe)?;
+        let reader = match (n.w.max(n.h) > HW_FROM).then(|| hw.manager()).flatten() {
+            Some(m) => open(path, Some(m)).unwrap_or(probe),
+            None => probe,
+        };
+        let (w, h) = fit(n.w, n.h, w, h);
+        output_nv12(&reader, w, h)?;
+        let layout = layout(&reader)?;
+        let frame_ms = (1000.0 / n.fps).round() as u32;
+        Ok(Stream { reader, layout, bt709: n.bt709, frame_ms, nv12: Vec::new() })
+    }
+
+    /// Длительность файла, мс.
+    pub fn duration_ms(&self) -> Option<u32> {
+        duration_ms(&self.reader)
     }
 
     /// Видимая часть кадра — плотный NV12 (`w`×`h`, стороны чётные).
@@ -448,6 +461,30 @@ impl Stream {
             ok.then_some(())?;
         }
         Some((&self.nv12, l.w, l.h))
+    }
+}
+
+/// Перемотать источник к `ms`.
+pub fn seek_reader(reader: &IMFSourceReader, ms: u32) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Variant::VT_I8;
+    let mut pos = PROPVARIANT::default();
+    // SAFETY: PROPVARIANT типа VT_I8 — время в единицах по 100 нс.
+    unsafe {
+        let v = &mut pos.Anonymous.Anonymous;
+        v.vt = VT_I8;
+        v.Anonymous.hVal = ms as i64 * 10_000;
+        reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pos)
+    }
+}
+
+/// Длительность файла по данным источника, мс.
+pub fn duration_ms(reader: &IMFSourceReader) -> Option<u32> {
+    // SAFETY: MF_PD_DURATION — PROPVARIANT типа VT_UI8 (единицы по 100 нс).
+    unsafe {
+        let pv = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION).ok()?;
+        let ticks = pv.Anonymous.Anonymous.Anonymous.uhVal;
+        (ticks > 0).then(|| (ticks / 10_000).min(u32::MAX as u64) as u32)
     }
 }
 
@@ -514,7 +551,7 @@ fn first_frame(path: &Path, px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let f = s.read().ok()??;
     let bt709 = s.bt709;
     let (nv12, w, h) = s.nv12(&f)?;
-    Some(crate::round::Composer::default().frame(nv12, w, h, bt709, px, None))
+    Some(crate::player::Composer::default().frame(nv12, w, h, bt709, px, None))
 }
 
 /// Первый кадр видео в RGB (для превью в демо-режиме).
@@ -545,7 +582,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo-round.mp4");
         assert!(startup());
         let mut s = Stream::open(&path).expect("open");
-        let mut c = crate::round::Composer::default();
+        let mut c = crate::player::Composer::default();
         let t = std::time::Instant::now();
         let mut n = 0;
         let mut last = None;

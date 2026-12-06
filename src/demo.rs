@@ -24,6 +24,33 @@ const DEMO_ROUND: &[u8] = include_bytes!("../assets/demo-round.mp4");
 /// Видеостикер для демо: WebM VP9 с прозрачностью, 512×512, 2 с, 40 КБ.
 const DEMO_WEBM: &[u8] = include_bytes!("../assets/demo-sticker.webm");
 
+/// Видео для демо: MP4 H.264 640×360 + AAC (звук — демо-голосовое, полоса
+/// пульсирует с его громкостью), 11 с, 125 КБ.
+const DEMO_VIDEO: &[u8] = include_bytes!("../assets/demo-video.mp4");
+
+/// Записать файл демо, если его нет или он от прежней версии (другой размер).
+fn put(path: &std::path::Path, bytes: &[u8]) -> bool {
+    let same = std::fs::metadata(path).is_ok_and(|m| m.len() == bytes.len() as u64);
+    !same && std::fs::write(path, bytes).is_ok()
+}
+
+/// Первый кадр видео — JPEG-превью (Media Foundation — в отдельном потоке:
+/// у потока интерфейса свой режим COM).
+fn put_poster(clip: std::path::PathBuf, poster: &std::path::Path, w: u32, h: u32) {
+    let jpeg = std::thread::spawn(move || {
+        let rgb = crate::video::poster(&clip, w, h)?;
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+            .encode(rgb.as_bytes(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .ok()?;
+        Some(out)
+    })
+    .join();
+    if let Ok(Some(jpeg)) = jpeg {
+        let _ = std::fs::write(poster, jpeg);
+    }
+}
+
 /// GIF для демо: MP4 H.264 без звука, как у Telegram (3 с, 320×240, 40 КБ).
 const DEMO_GIF: &[u8] = include_bytes!("../assets/demo-gif.mp4");
 
@@ -155,13 +182,14 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(VOICES, 2).is_none() {
             store.upsert_chats(&[seed_voices(store)]);
         }
-        if store.get_message(VIDEOS, 2).is_none() {
+        // Чаты из прошлых версий демо (видео без звука) — заново.
+        if store.get_message(VIDEOS, 4).is_none_or(|m| m.media_w != 640) {
             store.upsert_chats(&[seed_videos(store)]);
         }
         if store.get_message(ROUNDS, 2).is_none() {
             store.upsert_chats(&[seed_rounds(store)]);
         }
-        if store.get_message(ALBUMS, 2).is_none() {
+        if store.get_message(ALBUMS, 10).is_none_or(|m| m.media_w != 640) {
             store.upsert_chats(&[seed_albums(store)]);
         }
         if store.get_message(STICKERS, 10).is_none() {
@@ -328,31 +356,18 @@ fn seed_videos(store: &Store) -> ChatRow {
     ] {
         let mut m = msg(VIDEOS, id, out, if out { "Вы" } else { "GIF и видео" }, 900 - id as i64 * 30, text);
         m.media_kind = kind;
-        m.media_w = 320;
-        m.media_h = 240;
-        m.media_size = DEMO_GIF.len() as i64;
+        let video = kind == MediaKind::Video;
+        let bytes = if video { DEMO_VIDEO } else { DEMO_GIF };
+        (m.media_w, m.media_h) = if video { (640, 360) } else { (320, 240) };
+        m.media_size = bytes.len() as i64;
         let clip = crate::config::media_dir().join(format!("{VIDEOS}_{id}.mp4"));
-        if !clip.exists() {
-            let _ = std::fs::write(&clip, DEMO_GIF);
-        }
-        if kind == MediaKind::Video {
-            m.media_desc = "Видео 0:03".into();
+        let fresh = put(&clip, bytes);
+        if video {
+            m.media_desc = "Видео 0:11".into();
             m.media_path = clip.to_string_lossy().into_owned();
             let poster = crate::tg::media_cache_path(VIDEOS, id, kind);
-            if !poster.exists() {
-                // Media Foundation — в отдельном потоке: у потока интерфейса свой режим COM.
-                let jpeg = std::thread::spawn(move || {
-                    let rgb = crate::video::poster(&clip, 320, 240)?;
-                    let mut out = Vec::new();
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-                        .encode(rgb.as_bytes(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-                        .ok()?;
-                    Some(out)
-                })
-                .join();
-                if let Ok(Some(jpeg)) = jpeg {
-                    let _ = std::fs::write(poster, jpeg);
-                }
+            if fresh || !poster.exists() {
+                put_poster(clip, &poster, 640, 360);
             }
         }
         msgs.push(m);
@@ -396,7 +411,7 @@ fn seed_albums(store: &Store) -> ChatRow {
         (7, false, 9003, LAND, false, ""),
         (8, false, 9003, SQ, false, ""),
         (9, false, 9003, PORT, false, ""),
-        (10, false, 9003, SQ, true, ""),
+        (10, false, 9003, (640, 360), true, ""),
         (11, false, 9004, PANO, false, "Семь снимков: раскладка — как в Telegram"),
         (12, false, 9004, PORT, false, ""),
         (13, false, 9004, SQ, false, ""),
@@ -412,19 +427,19 @@ fn seed_albums(store: &Store) -> ChatRow {
         m.media_w = w as i32;
         m.media_h = h as i32;
         m.media_kind = if video { MediaKind::Video } else { MediaKind::Photo };
-        m.media_desc = if video { "Видео 0:03".into() } else { "Фото".into() };
+        m.media_desc = if video { "Видео 0:11".into() } else { "Фото".into() };
         let path = crate::tg::media_cache_path(ALBUMS, id, m.media_kind);
-        if !path.exists() {
+        if video {
+            // Видео альбома — демо-видео, превью — его первый кадр.
+            let clip = crate::config::media_dir().join(format!("{ALBUMS}_{id}.mp4"));
+            if put(&clip, DEMO_VIDEO) || !path.exists() {
+                put_poster(clip.clone(), &path, w, h);
+            }
+            m.media_path = clip.to_string_lossy().into_owned();
+        } else if !path.exists() {
             let _ = std::fs::write(&path, demo_photo(id as u32, w, h));
         }
         m.media_size = std::fs::metadata(&path).map(|f| f.len() as i64).unwrap_or(0);
-        if video {
-            let clip = crate::config::media_dir().join(format!("{ALBUMS}_{id}.mp4"));
-            if !clip.exists() {
-                let _ = std::fs::write(&clip, DEMO_GIF);
-            }
-            m.media_path = clip.to_string_lossy().into_owned();
-        }
         msgs.push(m);
     }
     msgs.push(msg(ALBUMS, 18, true, "Вы", 500, "Красиво! Каждый снимок открывается по клику"));

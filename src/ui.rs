@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{Color, ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::config::{self, Settings};
 use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
@@ -232,6 +232,15 @@ fn voice_secs(m: &MsgRow) -> u32 {
     }
 }
 
+/// Длительность видео, с: из подписи «Видео 0:15» (у видео `media_w` — ширина кадра).
+fn voice_secs_video(m: &MsgRow) -> u32 {
+    let mut it = video_dur(m).split(':').map(|x| x.parse::<u32>().unwrap_or(0));
+    match (it.next(), it.next()) {
+        (Some(mm), Some(ss)) => mm * 60 + ss,
+        _ => 0,
+    }
+}
+
 fn fmt_dur(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
@@ -348,6 +357,8 @@ struct Viewer {
     cache: HashMap<i32, (Image, u32)>,
     /// Запрошенные декодирования: (сообщение, размер).
     pending: HashSet<(i32, u32)>,
+    /// Видео скачивается, чтобы начаться с доли `at`: (сообщение, at).
+    waiting: Option<(i32, f32)>,
     /// Для замера: сколько снимков показано и сколько из них сразу чётко.
     shows: u32,
     sharp: u32,
@@ -542,7 +553,7 @@ struct Ui {
     /// Плеер голосовых (поток `audio` создаётся при первом проигрывании).
     player: Option<crate::audio::Player>,
     /// Плеер кружков (видео по часам звука из `player`).
-    rounds: Option<crate::round::Rounds>,
+    video_player: Option<crate::player::VideoPlayer>,
     /// Для замера альбомов: картинок в кэше до открытия чата (число, байты).
     bench_images: (usize, usize),
     /// Голосовое в плеере (чат, сообщение) и идёт ли звук.
@@ -767,7 +778,7 @@ pub fn setup(
         shown: Vec::new(),
         images: ImageCache::new(IMAGE_BUDGET),
         player: None,
-        rounds: None,
+        video_player: None,
         bench_images: (0, 0),
         voice: None,
         voice_playing: false,
@@ -1038,9 +1049,35 @@ fn run_bench() {
                 .flatten()
                 .unwrap_or_default();
                 log::info!(target: "rustgram::perf", "{line}");
+                // Видео в просмотрщике без звука: звук по ходу, кадры по его часам.
+                with_ui(|u| {
+                    u.viewer_close();
+                    u.demo_open(demo::VIDEOS);
+                    u.player().send(crate::audio::Cmd::Volume(0.0));
+                    u.open_viewer(4);
+                    u.viewer_play();
+                });
+            }
+            // Замер — после разового старта (файл, декодеры, устройство).
+            262 => {
+                phase.set((perf::cpu_ms(), Instant::now()));
+                ui_cpu.set(perf::thread_cpu_ms());
+            }
+            282 => {
+                let (cpu, t) = phase.get();
+                let at = with_ui(|u| u.app().get_voice_time().to_string()).unwrap_or_default();
+                log::info!(
+                    target: "rustgram::perf",
+                    "viewer video playing (640x360 with sound, position {at}): CPU {:.0} ms over {:.1} s ({:.1}% of one core; UI thread {:.0} ms), RSS {:.0} MB",
+                    perf::cpu_ms() - cpu,
+                    t.elapsed().as_secs_f64(),
+                    (perf::cpu_ms() - cpu) / (t.elapsed().as_secs_f64() * 10.0),
+                    perf::thread_cpu_ms() - ui_cpu.get(),
+                    perf::rss_mb()
+                );
                 with_ui(|u| u.viewer_close());
             }
-            61..=258 => {}
+            61..=282 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1257,6 +1294,7 @@ fn register_callbacks(app: &App<'_>) {
     cb!(on_viewer_zoomed, |u, z| u.viewer_zoomed(z));
     cb!(on_viewer_close, |u| u.viewer_close());
     cb!(on_viewer_play, |u| u.viewer_play());
+    cb!(on_viewer_seek, |u, frac| u.viewer_seek(frac));
     cb!(on_window_minimized, |u, m| {
         u.minimized = m;
         u.tg.send(Cmd::SetActive(u.visible && !m));
@@ -1312,6 +1350,13 @@ impl Ui {
             "viewer" => {
                 self.demo_open(demo::ALBUMS);
                 self.open_viewer(11);
+            }
+            // Видео в просмотрщике играет (без звука) — кадр и полоса управления.
+            "viewer-video" => {
+                self.demo_open(demo::VIDEOS);
+                self.player().send(crate::audio::Cmd::Volume(0.0));
+                self.open_viewer(4);
+                self.viewer_play();
             }
             "viewer-zoom" => {
                 self.demo_open(demo::ALBUMS);
@@ -1506,6 +1551,9 @@ impl Ui {
             }
             Event::RoundFrame { chat, id, buf } => self.on_round_frame(chat, id, buf),
             Event::ViewerImage { chat, id, buf, max } => self.on_viewer_image(chat, id, buf, max),
+            Event::ViewerFrame { chat, id, buf, pos_ms, dur_ms } => self.on_viewer_frame(chat, id, buf, pos_ms, dur_ms),
+            Event::MediaProgress { chat, id, done, total } => self.on_media_progress(chat, id, done, total),
+            Event::VideoFile { chat, id, path } => self.on_video_file(chat, id, path),
             Event::VoiceFile { chat, id, path } => {
                 if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
                     self.refresh_row(id);
@@ -1643,6 +1691,17 @@ impl Ui {
                 }
                 if self.open == Some(chat) && !self.refresh_album_cell(id) {
                     self.refresh_row(id);
+                }
+                // Превью видео (или фото, пока чёткого нет) — и в просмотрщик.
+                if let Some(v) = &self.viewer
+                    && v.chat == chat
+                    && v.id == id
+                    && !v.cache.contains_key(&id)
+                    && let Some(img) = self.images.get(&(chat, id))
+                {
+                    let app = self.app();
+                    app.set_viewer_image(img);
+                    app.set_viewer_loaded(true);
                 }
             }
             Event::Avatar { chat, buf } => {
@@ -2397,10 +2456,10 @@ impl Ui {
         self.player.get_or_insert_with(|| crate::audio::Player::new(sink))
     }
 
-    fn rounds(&mut self) -> &crate::round::Rounds {
+    fn video_player(&mut self) -> &crate::player::VideoPlayer {
         let audio = self.player().clone();
         let sink = self.sink.clone();
-        self.rounds.get_or_insert_with(|| crate::round::Rounds::new(audio, sink))
+        self.video_player.get_or_insert_with(|| crate::player::VideoPlayer::new(audio, sink))
     }
 
     /// Кадр играющего кружка (уже круглый, с кольцом прогресса) — вместо превью.
@@ -2491,8 +2550,9 @@ impl Ui {
             if !self.images.contains(&(chat, id)) && self.image_requested.insert((chat, id)) {
                 crate::video::round_poster(chat, id, path.clone(), px, self.sink.clone());
             }
-            let cmd = crate::round::Cmd::Play { key: (chat, id), path, at, px, dur_ms: dur * 1000 };
-            self.rounds().send(cmd);
+            let mode = crate::player::Mode::Round { px };
+            let cmd = crate::player::Cmd::Play { key: (chat, id), path, at, dur_ms: dur * 1000, mode };
+            self.video_player().send(cmd);
         } else {
             self.player().send(crate::audio::Cmd::Play { key: (chat, id), path, at });
         }
@@ -2515,6 +2575,7 @@ impl Ui {
         app.set_voice_playing(false);
         app.set_voice_progress(0.0);
         app.set_round_live(false);
+        app.set_viewer_live(false);
     }
 
     fn on_voice_state(&mut self, chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool) {
@@ -2529,6 +2590,11 @@ impl Ui {
             app.set_voice_playing(false);
             app.set_voice_progress(0.0);
             app.set_round_live(false);
+            app.set_viewer_live(false);
+            // Видео из просмотрщика ничего за собой не запускает.
+            if self.find(id).is_some_and(|m| m.media_kind == MediaKind::Video) {
+                return;
+            }
             // Следующее голосовое или кружок ниже по ленте играет сразу, как в Telegram.
             let next = self
                 .msgs
@@ -3113,6 +3179,7 @@ impl Ui {
     }
 
     fn viewer_close(&mut self) {
+        self.viewer_stop_video();
         // Декодированные снимки освобождаются вместе с состоянием.
         self.viewer = None;
         let app = self.app();
@@ -3134,6 +3201,7 @@ impl Ui {
     /// (растянутую), пока не придёт чёткая. Соседние снимки декодируются заранее.
     fn viewer_show(&mut self, id: i32) {
         let Some(m) = self.find(id).cloned() else { return };
+        self.viewer_stop_video();
         let items = self.viewer_items();
         let i = items.iter().position(|&x| x == id).unwrap_or(0);
         let near = (i.checked_sub(1).map(|j| items[j]), items.get(i + 1).copied());
@@ -3160,12 +3228,18 @@ impl Ui {
         app.set_viewer_has_prev(near.0.is_some());
         app.set_viewer_has_next(near.1.is_some());
         app.set_viewer_video(m.media_kind == MediaKind::Video);
+        app.set_viewer_id(id);
         app.set_viewer_duration(ss(video_dur(&m)));
         app.set_viewer_zoom(1.0);
         app.set_viewer_pan_x(0.0);
         app.set_viewer_pan_y(0.0);
-        app.set_viewer_loaded(image.is_some());
+        let has_image = image.is_some();
+        app.set_viewer_loaded(has_image);
         app.set_viewer_image(image.unwrap_or_default());
+        // Превью видео ещё не загружено лентой — просим его.
+        if !has_image && m.media_kind == MediaKind::Video {
+            self.request_image(id);
+        }
         for k in [Some(id), near.1, near.0].into_iter().flatten() {
             self.viewer_request(k, 1.0);
         }
@@ -3250,15 +3324,126 @@ impl Ui {
         }
     }
 
-    /// Видео из просмотрщика: пока — в системном плеере.
+    /// ▶ / пробел в просмотрщике: играет — пауза и обратно; иначе начать.
     fn viewer_play(&mut self) {
-        let Some(id) = self.viewer.as_ref().map(|v| v.id) else { return };
-        let Some(m) = self.find(id).cloned() else { return };
-        if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
-            open_path(&m.media_path);
-        } else {
-            self.download(id, true);
+        let Some((chat, id)) = self.viewer.as_ref().map(|v| (v.chat, v.id)) else { return };
+        if self.voice == Some((chat, id)) {
+            return self.voice_toggle(id);
         }
+        self.viewer_play_at(0.0);
+    }
+
+    /// Начать видео с доли `at`: файл есть — сразу, иначе — после скачивания.
+    fn viewer_play_at(&mut self, at: f32) {
+        let Some((chat, id)) = self.viewer.as_ref().map(|v| (v.chat, v.id)) else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        if m.media_kind != MediaKind::Video {
+            return;
+        }
+        let cached = tg::video_file_path(chat, id);
+        let path = if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
+            Some(PathBuf::from(&m.media_path))
+        } else {
+            cached.exists().then_some(cached)
+        };
+        match path {
+            Some(path) => self.viewer_start_video(id, path, at),
+            None => {
+                if let Some(v) = self.viewer.as_mut() {
+                    v.waiting = Some((id, at));
+                }
+                self.app().set_viewer_progress(ss("Загрузка…"));
+                self.tg.send(Cmd::LoadVideo { chat, id });
+            }
+        }
+    }
+
+    fn viewer_start_video(&mut self, id: i32, path: PathBuf, at: f32) {
+        let Some(chat) = self.viewer.as_ref().map(|v| v.chat) else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        self.voice_stop();
+        if let Some(v) = self.viewer.as_mut() {
+            v.waiting = None;
+        }
+        // Кадры — в размер показа (вписаны в окно), не больше исходного.
+        let need = self.viewer_need(&m, 1.0) as f32;
+        let (iw, ih) = (m.media_w.max(1) as f32, m.media_h.max(1) as f32);
+        let k = need / iw.max(ih);
+        let (w, h) = (((iw * k) as u32).max(2), ((ih * k) as u32).max(2));
+        self.voice = Some((chat, id));
+        self.voice_playing = true;
+        let dur = voice_secs_video(&m);
+        let app = self.app();
+        app.set_viewer_progress(ss(""));
+        app.set_voice_id(id);
+        app.set_voice_playing(true);
+        app.set_voice_progress(at);
+        app.set_voice_time(ss(format!("{} / {}", fmt_dur((dur as f32 * at) as u32), fmt_dur(dur))));
+        let tempo = self.voice_tempo;
+        self.player().send(crate::audio::Cmd::Tempo(tempo));
+        let mode = crate::player::Mode::Viewer { w, h };
+        let cmd = crate::player::Cmd::Play { key: (chat, id), path, at, dur_ms: dur * 1000, mode };
+        self.video_player().send(cmd);
+    }
+
+    /// Перемотка видео в просмотрщике (щелчок по полосе).
+    fn viewer_seek(&mut self, frac: f32) {
+        let Some((chat, id)) = self.viewer.as_ref().map(|v| (v.chat, v.id)) else { return };
+        if self.voice == Some((chat, id)) {
+            self.app().set_voice_progress(frac);
+            self.player().send(crate::audio::Cmd::Seek(frac));
+        } else {
+            self.viewer_play_at(frac);
+        }
+    }
+
+    /// Кадр видео в просмотрщике.
+    fn on_viewer_frame(&mut self, chat: i64, id: i32, buf: SharedPixelBuffer<Rgb8Pixel>, pos_ms: u32, dur_ms: u32) {
+        let current = self.viewer.as_ref().is_some_and(|v| v.chat == chat && v.id == id);
+        if !current || self.voice != Some((chat, id)) {
+            return;
+        }
+        let app = self.app();
+        app.set_viewer_frame(Image::from_rgb8(buf));
+        app.set_viewer_live(true);
+        app.set_voice_progress((pos_ms as f32 / dur_ms.max(1) as f32).min(1.0));
+    }
+
+    /// Ход скачивания видео — в просмотрщике.
+    fn on_media_progress(&mut self, chat: i64, id: i32, done: u64, total: u64) {
+        if self.viewer.as_ref().is_some_and(|v| v.chat == chat && v.waiting.is_some_and(|w| w.0 == id)) {
+            let text = format!("{} из {}", tg::format_size(done as i64), tg::format_size(total as i64));
+            self.app().set_viewer_progress(ss(text));
+        }
+    }
+
+    fn on_video_file(&mut self, chat: i64, id: i32, path: Option<PathBuf>) {
+        let waiting = self.viewer.as_ref().filter(|v| v.chat == chat && v.id == id).and_then(|v| v.waiting);
+        let Some((_, at)) = waiting.filter(|w| w.0 == id) else { return };
+        match path {
+            Some(path) => self.viewer_start_video(id, path, at),
+            None => {
+                if let Some(v) = self.viewer.as_mut() {
+                    v.waiting = None;
+                }
+                self.app().set_viewer_progress(ss(""));
+                self.apply(Event::Error("Не удалось скачать видео".into()));
+            }
+        }
+    }
+
+    /// Уходим со снимка или закрываем просмотрщик — его видео останавливается.
+    fn viewer_stop_video(&mut self) {
+        let playing = self.viewer.as_ref().is_some_and(|v| self.voice == Some((v.chat, v.id)));
+        if playing {
+            self.voice_stop();
+        }
+        if let Some(v) = self.viewer.as_mut() {
+            v.waiting = None;
+        }
+        let app = self.app();
+        app.set_viewer_live(false);
+        app.set_viewer_progress(ss(""));
     }
 
     /// Открыть текущий снимок во внешней программе: полный размер, если скачан.

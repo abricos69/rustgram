@@ -88,7 +88,10 @@ export component AppWindow inherits Window {
     // градиентов. Пока картинки нет — те же слои, рассчитываемые Slint.
     changed width => { App.window-resized(); }
     changed height => { App.window-resized(); }
+    // Пока открыт просмотрщик, фон и интерфейс под ним не рисуются: иначе
+    // каждый кадр видео или шаг зума перерисовывал бы и ленту под ним.
     if App.has-background: Image {
+        visible: !App.viewer-open;
         width: parent.width;
         height: parent.height;
         source: App.background;
@@ -118,24 +121,27 @@ export component AppWindow inherits Window {
 
     if App.screen != "main": LoginScreen { }
 
-    if App.screen == "main": HorizontalLayout {
-        padding: 10px;
-        spacing: 10px;
-        Sidebar {
-            width: clamp(root.width * 0.3, 300px, 420px);
-        }
-        ChatPane {
-            horizontal-stretch: 1;
-        }
-        // Правая панель: одна из трёх, такая же скруглённая, как список чатов.
-        if App.open-id != "" && App.picker-open: PickerPanel {
-            width: 360px;
-        }
-        if App.open-id != "" && App.profile-open && !App.picker-open: ProfilePanel {
-            width: 360px;
-        }
-        if App.open-id != "" && App.search-open && !App.picker-open && !App.profile-open: SearchPanel {
-            width: 360px;
+    if App.screen == "main": Rectangle {
+        visible: !App.viewer-open;
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 10px;
+            Sidebar {
+                width: clamp(root.width * 0.3, 300px, 420px);
+            }
+            ChatPane {
+                horizontal-stretch: 1;
+            }
+            // Правая панель: одна из трёх, такая же скруглённая, как список чатов.
+            if App.open-id != "" && App.picker-open: PickerPanel {
+                width: 360px;
+            }
+            if App.open-id != "" && App.profile-open && !App.picker-open: ProfilePanel {
+                width: 360px;
+            }
+            if App.open-id != "" && App.search-open && !App.picker-open && !App.profile-open: SearchPanel {
+                width: 360px;
+            }
         }
     }
 

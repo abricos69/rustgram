@@ -22,7 +22,7 @@ use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesCo
 use grammers_session::types::{PeerId, PeerKind};
 use grammers_session::Session;
 use serde::{Deserialize, Serialize};
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use slint::{Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 use tokio::sync::{Semaphore, mpsc};
 
 use grammers_session::types::PeerRef;
@@ -63,6 +63,8 @@ pub enum Cmd {
     /// Фото для просмотрщика: полный размер, декодированный до `max` px по
     /// длинной стороне (0 — исходный, до 4096).
     LoadFull { chat: i64, id: i32, max: u32 },
+    /// Видео для просмотрщика: скачать файл в кэш медиа (с ходом скачивания).
+    LoadVideo { chat: i64, id: i32 },
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
@@ -138,7 +140,13 @@ pub enum Event {
     Voice { chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool },
     /// Фото для просмотрщика декодировано (`max` — запрошенный размер).
     ViewerImage { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel>, max: u32 },
-    /// Кадр играющего кружка (шлёт поток `round`): уже круглый, с кольцом прогресса.
+    /// Кадр видео в просмотрщике (шлёт поток `player`) и позиция звука на нём.
+    ViewerFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgb8Pixel>, pos_ms: u32, dur_ms: u32 },
+    /// Ход скачивания видео, байты.
+    MediaProgress { chat: i64, id: i32, done: u64, total: u64 },
+    /// Видео скачано (`None` — не удалось).
+    VideoFile { chat: i64, id: i32, path: Option<PathBuf> },
+    /// Кадр играющего кружка (шлёт поток `player`): уже круглый, с кольцом прогресса.
     RoundFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel> },
     /// Файл голосового скачан (`None` — не удалось).
     VoiceFile { chat: i64, id: i32, path: Option<PathBuf> },
@@ -893,6 +901,7 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::SetStickerSize(px) => ctx.sh.sticker_px.store(px, Ordering::Relaxed),
         Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
         Cmd::LoadFull { chat, id, max } => load_full(&ctx, chat, id, max).await,
+        Cmd::LoadVideo { chat, id } => load_video(&ctx, chat, id).await,
         Cmd::MarkListened { chat, id } => mark_listened(&ctx, chat, id).await,
         Cmd::LoadImage { chat, id, max } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
@@ -2528,6 +2537,95 @@ async fn fetch_full(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Видео для просмотрщика в кэше медиа.
+pub fn video_file_path(chat: i64, id: i32) -> PathBuf {
+    config::media_dir().join(format!("{chat}_{id}.mp4"))
+}
+
+/// Скачать видео для просмотрщика (один раз), сообщая о ходе.
+async fn load_video(ctx: &Ctx, chat: i64, id: i32) {
+    let path = video_file_path(chat, id);
+    if !path.exists() {
+        let res = async {
+            let media = get_media(ctx, chat, id).await?;
+            let Media::Document(d) = &media else { anyhow::bail!("в сообщении нет видео") };
+            let size = d.size().unwrap_or(0) as u64;
+            let _span = crate::perf::Span::new("video.fetch", size as usize);
+            download_progress(ctx, d, size, &path, |done| {
+                ctx.sink.send(Event::MediaProgress { chat, id, done, total: size })
+            })
+            .await
+        }
+        .await;
+        if let Err(e) = res {
+            log::warn!("video {chat}/{id}: {e}");
+            ctx.sink.send(Event::VideoFile { chat, id, path: None });
+            return;
+        }
+    }
+    ctx.sink.send(Event::VideoFile { chat, id, path: Some(path) });
+}
+
+/// Скачать файл частями по 512 КБ, по 4 параллельно (как `download_media` у
+/// grammers для больших файлов), сообщая о ходе раз в ~0,2 с.
+async fn download_progress<D: Downloadable>(
+    ctx: &Ctx,
+    d: &D,
+    size: u64,
+    path: &Path,
+    mut progress: impl FnMut(u64),
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    const CHUNK: u64 = 512 * 1024;
+    const PARALLEL: usize = 4;
+    let tmp = part_path(path);
+    let res = async {
+        if size == 0 {
+            // Размер не известен — одним потоком, без хода.
+            return Ok(ctx.client.download_media(d, &tmp).await?);
+        }
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let chunks = size.div_ceil(CHUNK);
+        let mut set = tokio::task::JoinSet::new();
+        let (mut next, mut done, mut last) = (0u64, 0u64, Instant::now());
+        loop {
+            while set.len() < PARALLEL && next < chunks {
+                let mut it = ctx.client.iter_download(d).skip_chunks(next as i32);
+                let i = next;
+                set.spawn(async move { (i, it.next().await) });
+                next += 1;
+            }
+            let Some(joined) = set.join_next().await else { break };
+            let (i, chunk) = joined?;
+            let data = chunk?.unwrap_or_default();
+            file.seek(std::io::SeekFrom::Start(i * CHUNK)).await?;
+            file.write_all(&data).await?;
+            done += data.len() as u64;
+            if last.elapsed() > Duration::from_millis(200) {
+                progress(done);
+                last = Instant::now();
+            }
+        }
+        file.flush().await?;
+        progress(done);
+        anyhow::Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            anyhow::ensure!(path.exists(), "файл не сохранился");
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 async fn load_voice(ctx: &Ctx, chat: i64, id: i32) {

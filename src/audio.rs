@@ -40,7 +40,8 @@ pub const WAVE_BARS: u32 = 40;
 
 // ═══════════════════════════ OGG Opus ═══════════════════════════
 
-/// Звук для проигрывания: пакеты OGG Opus (голосовые) или готовый PCM (кружки).
+/// Звук для проигрывания: пакеты OGG Opus (голосовые), готовый PCM (кружки),
+/// звук, который декодируется по ходу (видео), или тишина (видео без звука).
 /// Все позиции — в отсчётах частоты декодирования `rate` от начала звука.
 pub struct Clip {
     rate: u32,
@@ -58,6 +59,95 @@ enum Data {
     },
     /// Моно PCM (кружок: звук из MP4 декодирует Media Foundation).
     Pcm(Vec<f32>),
+    /// Звук видео: декодируется по ходу проигрывания (см. [`Live`]).
+    Live(Arc<Live>),
+    /// Тишина: у видео нет звуковой дорожки, а часы для картинки нужны.
+    Silence,
+}
+
+/// Звук, который по ходу проигрывания декодирует поток плеера (видео в
+/// просмотрщике — до часа и больше, целиком его не держим): он дописывает
+/// отсчёты на пару секунд вперёд, звуковой колбэк забирает. Перемотка —
+/// заявка, которую поток плеера выполняет.
+#[derive(Default)]
+pub struct Live {
+    q: Mutex<LiveQ>,
+}
+
+#[derive(Default)]
+struct LiveQ {
+    /// Отсчёт клипа, с которого начинается `buf`.
+    start: u64,
+    buf: VecDeque<f32>,
+    /// Поток плеера дошёл до конца звука.
+    eof: bool,
+    /// Заявка на перемотку (отсчёт клипа).
+    seek: Option<u64>,
+}
+
+impl Live {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveQ> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Начать с отсчёта `at` (до первого `push`).
+    pub fn start_at(&self, at: u64) {
+        let mut q = self.lock();
+        q.start = at;
+        q.buf.clear();
+    }
+
+    /// Сколько отсчётов готово впереди.
+    pub fn ahead(&self) -> usize {
+        self.lock().buf.len()
+    }
+
+    /// Забрать заявку на перемотку: с какого отсчёта писать дальше.
+    pub fn take_seek(&self) -> Option<u64> {
+        self.lock().seek.take()
+    }
+
+    /// Дописать отсчёты, начиная с отсчёта `at` клипа: то, что раньше нужного
+    /// места, отбрасывается (декодер встаёт на кадр до точки перемотки), разрыв
+    /// заполняется тишиной.
+    pub fn push(&self, at: u64, pcm: &[f32]) {
+        let mut q = self.lock();
+        if q.seek.is_some() {
+            return;
+        }
+        let end = q.start + q.buf.len() as u64;
+        if at > end {
+            let gap = (at - end).min(48_000) as usize;
+            q.buf.extend(std::iter::repeat_n(0.0, gap));
+        }
+        let skip = (end.saturating_sub(at) as usize).min(pcm.len());
+        q.buf.extend(pcm[skip..].iter().copied());
+    }
+
+    /// Звук кончился.
+    pub fn finish(&self) {
+        self.lock().eof = true;
+    }
+
+    /// Перемотка со стороны проигрывания: буфер — мимо, поток плеера перематывает.
+    fn seek(&self, at: u64) {
+        let mut q = self.lock();
+        if q.start == at && !q.buf.is_empty() {
+            return;
+        }
+        q.start = at;
+        q.buf.clear();
+        q.eof = false;
+        q.seek = Some(at);
+    }
+}
+
+/// Что дал источник: звук, пока ничего (видео ещё не декодировало), конец.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Next {
+    Data,
+    Wait,
+    End,
 }
 
 impl Clip {
@@ -101,6 +191,16 @@ impl Clip {
         (rate > 0 && !pcm.is_empty()).then(|| Clip { rate, total: pcm.len() as u64, data: Data::Pcm(pcm) })
     }
 
+    /// Звук видео, который декодируется по ходу: `total` — длительность в отсчётах `rate`.
+    pub fn live(rate: u32, total: u64, live: Arc<Live>) -> Option<Clip> {
+        (rate > 0 && total > 0).then(|| Clip { rate, total, data: Data::Live(live) })
+    }
+
+    /// Тишина длительностью `ms`.
+    pub fn silence(ms: u32) -> Option<Clip> {
+        (ms > 0).then(|| Clip { rate: 8_000, total: ms as u64 * 8, data: Data::Silence })
+    }
+
     pub fn duration_ms(&self) -> u32 {
         (self.total * 1000 / self.rate as u64) as u32
     }
@@ -109,7 +209,7 @@ impl Clip {
     pub fn decode_all(&self) -> Vec<f32> {
         let Ok(mut src) = Source::new(self, 0) else { return Vec::new() };
         let mut out = Vec::with_capacity(self.total as usize);
-        while src.decode_next(self, |s| out.extend_from_slice(s)) {}
+        while src.decode_next(self, |s| out.extend_from_slice(s)) == Next::Data {}
         out
     }
 }
@@ -147,6 +247,8 @@ struct Source {
     /// Сколько отсчётов клипа уже выдано.
     pos: u64,
     opus: Option<OpusState>,
+    /// Порция звука из [`Live`] (без выделения памяти в звуковом колбэке).
+    chunk: Vec<f32>,
 }
 
 struct OpusState {
@@ -164,8 +266,14 @@ impl Source {
     /// Источник, готовый выдавать звук с отсчёта `at` (без pre-skip).
     fn new(clip: &Clip, at: u64) -> Result<Self, opus1::Error> {
         let at = at.min(clip.total);
-        let Data::Opus { starts, pre_skip, .. } = &clip.data else {
-            return Ok(Self { pos: at, opus: None });
+        let chunk = Vec::new();
+        let (starts, pre_skip) = match &clip.data {
+            Data::Opus { starts, pre_skip, .. } => (starts, pre_skip),
+            Data::Live(live) => {
+                live.seek(at);
+                return Ok(Self { pos: at, opus: None, chunk: Vec::with_capacity(PCM_CHUNK as usize) });
+            }
+            _ => return Ok(Self { pos: at, opus: None, chunk }),
         };
         let target = at + pre_skip;
         let from = target.saturating_sub(clip.rate as u64 * PRE_ROLL_MS / 1000);
@@ -178,27 +286,49 @@ impl Source {
             skip: target - start.min(target),
             pcm: vec![0.0; 5_760],
         };
-        Ok(Self { pos: at, opus: Some(opus) })
+        Ok(Self { pos: at, opus: Some(opus), chunk })
     }
 
-    /// Выдать в `out` следующую порцию звука. `false` — клип кончился.
-    fn decode_next(&mut self, clip: &Clip, mut out: impl FnMut(&[f32])) -> bool {
+    /// Выдать в `out` следующую порцию звука.
+    fn decode_next(&mut self, clip: &Clip, mut out: impl FnMut(&[f32])) -> Next {
         if self.pos >= clip.total {
-            return false;
+            return Next::End;
         }
         let (packets, o) = match (&clip.data, &mut self.opus) {
             (Data::Pcm(pcm), _) => {
                 let end = (self.pos + PCM_CHUNK).min(clip.total);
                 out(&pcm[self.pos as usize..end as usize]);
                 self.pos = end;
-                return true;
+                return Next::Data;
+            }
+            (Data::Silence, _) => {
+                static ZEROS: [f32; PCM_CHUNK as usize] = [0.0; PCM_CHUNK as usize];
+                let n = PCM_CHUNK.min(clip.total - self.pos);
+                out(&ZEROS[..n as usize]);
+                self.pos += n;
+                return Next::Data;
+            }
+            (Data::Live(live), _) => {
+                let mut q = live.lock();
+                if q.seek.is_some() || q.start != self.pos || q.buf.is_empty() {
+                    let done = q.eof && q.seek.is_none() && q.buf.is_empty() && q.start == self.pos;
+                    return if done { Next::End } else { Next::Wait };
+                }
+                let n = q.buf.len().min(PCM_CHUNK as usize).min((clip.total - self.pos) as usize);
+                self.chunk.clear();
+                self.chunk.extend(q.buf.drain(..n));
+                q.start += n as u64;
+                drop(q);
+                self.pos += n as u64;
+                out(&self.chunk);
+                return Next::Data;
             }
             (Data::Opus { packets, .. }, Some(o)) => (packets, o),
-            (Data::Opus { .. }, None) => return false,
+            (Data::Opus { .. }, None) => return Next::End,
         };
         let Some(p) = packets.get(o.next) else {
             self.pos = clip.total;
-            return false;
+            return Next::End;
         };
         o.next += 1;
         // Битый пакет — маскировка его длины (как при потере пакета).
@@ -217,7 +347,7 @@ impl Source {
         if keep > 0 {
             out(&o.pcm[drop..drop + keep]);
         }
-        true
+        Next::Data
     }
 }
 
@@ -239,6 +369,8 @@ struct Playback {
     frac: f64,
     prev: f32,
     cur: f32,
+    /// Источник кончился (у видео звук может кончиться раньше длительности).
+    done: bool,
 }
 
 impl Playback {
@@ -248,32 +380,35 @@ impl Playback {
         ts.set_tempo(tempo);
         let hop = vec![0.0; ts.min_output_buff_size() * 8];
         let ready = VecDeque::with_capacity(8_192);
-        Some(Self { clip, src, ts, tempo, ready, hop, played: at as f64, step, frac: 0.0, prev: 0.0, cur: 0.0 })
+        Some(Self { clip, src, ts, tempo, ready, hop, played: at as f64, step, frac: 0.0, prev: 0.0, cur: 0.0, done: false })
     }
 
     fn stretching(&self) -> bool {
         (self.tempo - 1.0).abs() > 0.01
     }
 
-    /// Дополнить `ready` следующим пакетом. `false` — исходный звук кончился
-    /// (хвост WSOLA к этому моменту уже выдан в `ready`).
-    fn produce(&mut self) -> bool {
+    /// Дополнить `ready` следующей порцией. При конце звука хвост WSOLA
+    /// к этому моменту уже выдан в `ready`.
+    fn produce(&mut self) -> Next {
         let stretching = self.stretching();
         let (ts, ready) = (&mut self.ts, &mut self.ready);
-        let more = self.src.decode_next(&self.clip, |s| {
+        let next = self.src.decode_next(&self.clip, |s| {
             if stretching {
                 ts.push(s);
             } else {
                 ready.extend(s.iter().copied());
             }
         });
-        if stretching {
-            if !more {
+        if next == Next::End {
+            self.done = true;
+        }
+        if stretching && next != Next::Wait {
+            if next == Next::End {
                 self.ts.set_draining();
             }
             self.pull_stretched();
         }
-        more
+        next
     }
 
     fn pull_stretched(&mut self) {
@@ -318,7 +453,8 @@ impl Playback {
     fn fill(&mut self, out: &mut [f32], ch: usize, volume: f32) -> bool {
         let frames = out.len() / ch.max(1);
         let need = (frames as f64 * self.step).ceil() as usize + 2;
-        while self.ready.len() < need && self.produce() {}
+        // Звук видео ещё не декодирован — тишина, часы стоят (картинка ждёт).
+        while self.ready.len() < need && self.produce() == Next::Data {}
         let resample = (self.step - 1.0).abs() > 1e-9;
         for frame in out.chunks_mut(ch.max(1)) {
             let s = if resample {
@@ -335,7 +471,8 @@ impl Playback {
             };
             frame.fill(s * volume);
         }
-        self.src.pos < self.clip.total || !self.ready.is_empty()
+        let finished = self.done || self.src.pos >= self.clip.total;
+        !finished || !self.ready.is_empty()
     }
 }
 

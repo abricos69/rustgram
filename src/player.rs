@@ -1,16 +1,17 @@
-//! Кружки (видеосообщения): видео со звуком прямо в ленте.
+//! Видео со звуком: кружки в ленте и видео в просмотрщике.
 //!
-//! Звук (AAC) Media Foundation декодирует целиком сразу — в 24 кГц моно
-//! (ресэмплер Windows): минута звука — 5,8 МБ и ~20 мс работы. Его играет плеер
-//! голосовых (`audio.rs`): там уже есть вывод, пауза и ускорение без смены тона.
+//! Звук играет плеер голосовых (`audio.rs`): там уже есть вывод, пауза и
+//! ускорение без смены тона. У кружка (до минуты) звук AAC Media Foundation
+//! декодирует целиком сразу — в 24 кГц моно (ресэмплер Windows): минута —
+//! 5,8 МБ и ~20 мс работы. Видео в просмотрщике бывает и часовым, поэтому его
+//! звук (48 кГц) декодируется по ходу, на пару секунд вперёд ([`audio::Live`]).
 //!
 //! Видео декодируется потоком, кадр за кадром, сразу в размер показа, и идёт
 //! по часам звука ([`audio::clock`]): кадр уходит в интерфейс, когда звук дошёл
 //! до его времени. Поэтому пауза, перемотка и 1.5×/2× у картинки получаются
-//! сами, а рассинхронизации неоткуда взяться. Кэша кадров нет: кружок длится
-//! до минуты, а играет один.
+//! сами, а рассинхронизации неоткуда взяться. Кэша кадров нет.
 //!
-//! Кадр целиком собирает этот поток ([`Composer`]): уменьшение, круг со
+//! Кадр кружка целиком собирает этот поток ([`Composer`]): уменьшение, круг со
 //! сглаженным краем и кольцо прогресса. Интерфейсу остаётся вывести готовую
 //! картинку 1:1 — обрезка по кругу и векторная дуга в программном рендере Slint
 //! стоили ~1 мс потока интерфейса на каждом кадре.
@@ -20,36 +21,49 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use slint::{Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::HSTRING;
 
-use crate::audio::{self, Clip, Key};
+use crate::audio::{self, Clip, Key, Live};
 use crate::tg::{Event, EventSink};
-use crate::video::Stream;
+use crate::video::{Hw, Stream};
 
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 /// Частота звука кружка: речи хватает полосы до 12 кГц, а WSOLA при ускорении
 /// и память (минута — 5,8 МБ) вдвое меньше, чем на 48 кГц.
 const RATE: u32 = 24_000;
+/// Частота звука видео: там бывает музыка — полная полоса.
+const VIDEO_RATE: u32 = 48_000;
+/// Сколько звука видео держать готовым впереди.
+const AHEAD_MS: u64 = 2_000;
 /// Сколько ждать, пока плеер голосовых начнёт звук.
 const START_WAIT: Duration = Duration::from_secs(3);
 
-pub enum Cmd {
-    /// Играть кружок с доли `at` (0..1); кадры — `px` по короткой стороне.
-    /// `dur_ms` — длительность из сообщения (нужна, только если в файле нет звука).
-    Play { key: Key, path: PathBuf, at: f32, px: u32, dur_ms: u32 },
+/// Что играть.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    /// Кружок в ленте: круг диаметром до `px` с кольцом прогресса; звук — целиком сразу.
+    Round { px: u32 },
+    /// Видео в просмотрщике: кадры вписаны в `w`×`h`; звук — по ходу.
+    Viewer { w: u32, h: u32 },
 }
 
-/// Плеер кружков: отдельный поток `round` (Media Foundation — в своём режиме COM).
-pub struct Rounds {
+pub enum Cmd {
+    /// Играть с доли `at` (0..1). `dur_ms` — длительность из сообщения (нужна,
+    /// если файл её не сообщает или в нём нет звука).
+    Play { key: Key, path: PathBuf, at: f32, dur_ms: u32, mode: Mode },
+}
+
+/// Плеер видео: отдельный поток `player` (Media Foundation — в своём режиме COM).
+pub struct VideoPlayer {
     tx: mpsc::Sender<Cmd>,
 }
 
-impl Rounds {
+impl VideoPlayer {
     pub fn new(audio: audio::Player, sink: EventSink) -> Self {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("round".into()).spawn(move || run(rx, audio, sink));
+        let _ = std::thread::Builder::new().name("player".into()).spawn(move || run(rx, audio, sink));
         Self { tx }
     }
 
@@ -60,6 +74,7 @@ impl Rounds {
 
 fn run(rx: mpsc::Receiver<Cmd>, audio: audio::Player, sink: EventSink) {
     let mf = crate::video::startup();
+    let mut hw = Hw::Untried;
     let mut next = None;
     loop {
         let cmd = match next.take() {
@@ -71,12 +86,13 @@ fn run(rx: mpsc::Receiver<Cmd>, audio: audio::Player, sink: EventSink) {
         };
         match cmd {
             Cmd::Play { .. } if !mf => sink.send(Event::Error("Видео недоступно: нет Media Foundation".into())),
-            Cmd::Play { key, path, at, px, dur_ms } => {
-                next = match play(key, &path, at, px, dur_ms, &rx, &audio, &sink) {
+            Cmd::Play { key, path, at, dur_ms, mode } => {
+                next = match play(key, &path, at, dur_ms, mode, &mut hw, &rx, &audio, &sink) {
                     Ok(next) => next,
                     Err(e) => {
-                        log::warn!("round {}/{}: {e}", key.0, key.1);
-                        sink.send(Event::Error("Не удалось проиграть видеосообщение".into()));
+                        log::warn!("video {}/{}: {e}", key.0, key.1);
+                        let what = if matches!(mode, Mode::Round { .. }) { "видеосообщение" } else { "видео" };
+                        sink.send(Event::Error(format!("Не удалось проиграть {what}")));
                         None
                     }
                 }
@@ -85,28 +101,52 @@ fn run(rx: mpsc::Receiver<Cmd>, audio: audio::Player, sink: EventSink) {
     }
 }
 
-/// Играть кружок, пока звук этого сообщения идёт. Возвращает команду,
-/// которая прервала проигрывание.
+/// Играть, пока звук этого сообщения идёт. Возвращает команду, которая
+/// прервала проигрывание.
 #[allow(clippy::too_many_arguments)]
 fn play(
     key: Key,
     path: &Path,
     at: f32,
-    px: u32,
     dur_ms: u32,
+    mode: Mode,
+    hw: &mut Hw,
     rx: &mpsc::Receiver<Cmd>,
     audio: &audio::Player,
     sink: &EventSink,
 ) -> anyhow::Result<Option<Cmd>> {
-    let span = crate::perf::Span::new("round.open", key.1 as usize);
-    let clip = match decode_audio(path)? {
-        Some(clip) => clip,
-        // Кружок без звука: часы идут по тишине той же длины.
-        None => Clip::from_pcm(8_000, vec![0.0; dur_ms.max(1_000) as usize * 8])
-            .ok_or_else(|| anyhow::anyhow!("пустой звук"))?,
+    let span = crate::perf::Span::new("video.open", key.1 as usize);
+    // Звук: у кружка — целиком; у видео — поток, который дописывает этот цикл.
+    let (clip, mut sound, mut video) = match mode {
+        Mode::Round { .. } => {
+            let clip = match AudioStream::open(path, RATE)? {
+                Some(mut a) => a.read_all()?,
+                None => None,
+            };
+            let video = Stream::open(path)?;
+            (clip.or_else(|| Clip::silence(dur_ms.max(1_000))), None, video)
+        }
+        Mode::Viewer { w, h } => {
+            let video = Stream::open_fit(path, w, h, hw)?;
+            let dur = video.duration_ms().filter(|&d| d > 0).unwrap_or(dur_ms.max(1_000));
+            let start_ms = (dur as f32 * at.clamp(0.0, 1.0)) as u32;
+            match AudioStream::open(path, VIDEO_RATE)? {
+                Some(mut a) => {
+                    let live = Arc::new(Live::default());
+                    live.start_at(start_ms as u64 * a.rate as u64 / 1000);
+                    if start_ms > 0 {
+                        a.seek(start_ms)?;
+                    }
+                    a.pump(&live)?;
+                    let total = dur as u64 * a.rate as u64 / 1000;
+                    (Clip::live(a.rate, total, live.clone()), Some((a, live)), video)
+                }
+                None => (Clip::silence(dur), None, video),
+            }
+        }
     };
+    let clip = clip.ok_or_else(|| anyhow::anyhow!("пустой звук"))?;
     let dur = clip.duration_ms();
-    let mut video = Stream::open(path)?;
     let mut composer = Composer::default();
     drop(span);
     audio.send(audio::Cmd::PlayClip { key, clip: Arc::new(clip), at });
@@ -118,13 +158,13 @@ fn play(
         if crate::perf::enabled() {
             log::info!(
                 target: "rustgram::perf",
-                "round.play: {shown} frames shown, {dropped} late, thread CPU {:.0} ms over {:.1} s",
+                "video.play: {shown} frames shown, {dropped} late, thread CPU {:.0} ms over {:.1} s",
                 crate::perf::thread_cpu_ms() - cpu,
                 started.elapsed().as_secs_f64()
             );
         }
     };
-    // Звук этого кружка уже шёл (его конец или смена сообщения — конец и видео).
+    // Звук этого сообщения уже шёл (его конец или смена сообщения — конец и видео).
     let mut seen = false;
     let mut seq = None;
     let mut pending: Option<crate::video::Frame> = None;
@@ -139,6 +179,10 @@ fn play(
             }
             Err(TryRecvError::Disconnected) => return Ok(None),
             Err(TryRecvError::Empty) => {}
+        }
+        // Звук видео — на пару секунд вперёд (и перемотка, если звук её заказал).
+        if let Some((a, live)) = sound.as_mut() {
+            a.pump(live)?;
         }
         let now = audio::clock();
         if now.key != Some(key) {
@@ -185,9 +229,19 @@ fn play(
             if need || !late {
                 let bt709 = video.bt709;
                 if let Some((nv12, w, h)) = video.nv12(&f) {
-                    let progress = now.ms as f32 / dur.max(1) as f32;
-                    let buf = composer.frame(nv12, w, h, bt709, px, Some(progress));
-                    sink.send(Event::RoundFrame { chat: key.0, id: key.1, buf });
+                    let (chat, id) = key;
+                    match mode {
+                        Mode::Round { px } => {
+                            let progress = now.ms as f32 / dur.max(1) as f32;
+                            let buf = composer.frame(nv12, w, h, bt709, px, Some(progress));
+                            sink.send(Event::RoundFrame { chat, id, buf });
+                        }
+                        Mode::Viewer { .. } => {
+                            let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+                            crate::anim::nv12_to_rgb(nv12, w as usize, h as usize, bt709, buf.make_mut_bytes());
+                            sink.send(Event::ViewerFrame { chat, id, buf, pos_ms: now.ms, dur_ms: dur });
+                        }
+                    }
                     shown += 1;
                 }
                 need = false;
@@ -199,6 +253,113 @@ fn play(
         // Ждём времени кадра (на паузе часы стоят — проверяем изредка).
         let wait = if now.playing { (pts - now.ms).clamp(1, 30) } else { 40 };
         std::thread::sleep(Duration::from_millis(wait as u64));
+    }
+}
+
+// ═══════════════════════════ звук ═══════════════════════════
+
+/// Звуковая дорожка файла: Media Foundation декодирует AAC и сразу приводит к
+/// моно `rate` (ресэмплер Windows; если недоступен — исходная частота).
+struct AudioStream {
+    reader: IMFSourceReader,
+    rate: u32,
+    ch: usize,
+    eos: bool,
+}
+
+impl AudioStream {
+    /// `None` — звуковой дорожки нет.
+    fn open(path: &Path, rate: u32) -> anyhow::Result<Option<AudioStream>> {
+        // SAFETY: вызовы Media Foundation с корректными аргументами.
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            if reader.SetStreamSelection(AUDIO, true).is_err() {
+                return Ok(None);
+            }
+            let float = |rate: Option<u32>| -> windows::core::Result<()> {
+                let mt = MFCreateMediaType()?;
+                mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+                if let Some(rate) = rate {
+                    mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 1)?;
+                    mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+                    mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
+                    mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                    mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4)?;
+                }
+                reader.SetCurrentMediaType(AUDIO, None, &mt)
+            };
+            // Частоту и каналы приводит ресэмплер Windows; не вышло — исходный формат.
+            if float(Some(rate)).is_err() {
+                float(None)?;
+            }
+            let cur = reader.GetCurrentMediaType(AUDIO)?;
+            let ch = cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize;
+            let rate = cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+            Ok(Some(AudioStream { reader, rate, ch, eos: false }))
+        }
+    }
+
+    /// Следующая порция: с какого отсчёта она начинается и сам звук (моно).
+    fn read(&mut self, out: &mut Vec<f32>) -> anyhow::Result<Option<u64>> {
+        // SAFETY: вызовы Media Foundation; буфер читается только между Lock и Unlock.
+        unsafe {
+            loop {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                self.reader.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    self.eos = true;
+                    return Ok(None);
+                }
+                let Some(sample) = sample else { continue };
+                let buf = sample.ConvertToContiguousBuffer()?;
+                let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                buf.Lock(&mut p, None, Some(&mut len))?;
+                let data = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
+                out.clear();
+                if self.ch == 1 {
+                    out.extend_from_slice(data);
+                } else {
+                    out.extend(data.chunks_exact(self.ch).map(|f| f.iter().sum::<f32>() / self.ch as f32));
+                }
+                buf.Unlock()?;
+                // Время — в единицах по 100 нс.
+                return Ok(Some(ts.max(0) as u64 * self.rate as u64 / 10_000_000));
+            }
+        }
+    }
+
+    /// Весь звук (кружок).
+    fn read_all(&mut self) -> anyhow::Result<Option<Clip>> {
+        let _span = crate::perf::Span::new("round.audio", 0);
+        let (mut pcm, mut part) = (Vec::new(), Vec::new());
+        while self.read(&mut part)?.is_some() {
+            pcm.extend_from_slice(&part);
+        }
+        Ok(Clip::from_pcm(self.rate, pcm))
+    }
+
+    fn seek(&mut self, ms: u32) -> anyhow::Result<()> {
+        crate::video::seek_reader(&self.reader, ms)?;
+        self.eos = false;
+        Ok(())
+    }
+
+    /// Дописать звук видео на [`AHEAD_MS`] вперёд; заявка на перемотку — сначала.
+    fn pump(&mut self, live: &Live) -> anyhow::Result<()> {
+        if let Some(at) = live.take_seek() {
+            self.seek((at * 1000 / self.rate as u64) as u32)?;
+        }
+        let ahead = (AHEAD_MS * self.rate as u64 / 1000) as usize;
+        let mut part = Vec::new();
+        while !self.eos && live.ahead() < ahead {
+            match self.read(&mut part)? {
+                Some(at) => live.push(at, &part),
+                None => live.finish(),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -351,60 +512,6 @@ fn circle(rgb: &[u8], d: u32, progress: Option<f32>, out: &mut [Rgba8Pixel]) {
     }
 }
 
-/// Весь звук файла — моно в [`RATE`] (если ресэмплер Windows недоступен — в
-/// исходной частоте). `None` — звуковой дорожки нет.
-fn decode_audio(path: &Path) -> anyhow::Result<Option<Clip>> {
-    let _span = crate::perf::Span::new("round.audio", 0);
-    // SAFETY: вызовы Media Foundation; буфер читается только между Lock и Unlock.
-    unsafe {
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        if reader.SetStreamSelection(AUDIO, true).is_err() {
-            return Ok(None);
-        }
-        let float = |rate: Option<u32>| -> windows::core::Result<()> {
-            let mt = MFCreateMediaType()?;
-            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-            if let Some(rate) = rate {
-                mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 1)?;
-                mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
-                mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
-                mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-                mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4)?;
-            }
-            reader.SetCurrentMediaType(AUDIO, None, &mt)
-        };
-        // Частоту и каналы приводит ресэмплер Windows; не вышло — исходный формат.
-        if float(Some(RATE)).is_err() {
-            float(None)?;
-        }
-        let cur = reader.GetCurrentMediaType(AUDIO)?;
-        let ch = cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize;
-        let rate = cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
-        let mut pcm = Vec::new();
-        loop {
-            let (mut flags, mut sample) = (0u32, None);
-            reader.ReadSample(AUDIO, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
-            }
-            let Some(sample) = sample else { continue };
-            let buf = sample.ConvertToContiguousBuffer()?;
-            let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
-            buf.Lock(&mut p, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
-            if ch == 1 {
-                pcm.extend_from_slice(data);
-            } else {
-                pcm.extend(data.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
-            }
-            buf.Unlock()?;
-        }
-        Ok(Clip::from_pcm(rate, pcm))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,7 +551,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo-round.mp4");
         assert!(crate::video::startup());
         let t = std::time::Instant::now();
-        let clip = decode_audio(&path).unwrap().expect("звук есть");
+        let clip = AudioStream::open(&path, RATE).unwrap().expect("звук есть").read_all().unwrap().expect("звук");
         let took = t.elapsed();
         // ffprobe: 11.34 с.
         assert!((clip.duration_ms() as i64 - 11_340).abs() < 120, "{}", clip.duration_ms());

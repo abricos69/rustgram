@@ -297,6 +297,12 @@ export global App {
     in property <bool> viewer-has-next;
     in property <bool> viewer-video;
     in property <string> viewer-duration;
+    // Видео: id снимка (сравнивается с voice-id — играет ли он), идут ли кадры,
+    // текущий кадр, ход скачивания.
+    in property <int> viewer-id;
+    in property <bool> viewer-live;
+    in property <image> viewer-frame;
+    in property <string> viewer-progress;
     // Зум (1 — вписан в окно) и сдвиг центра снимка; меняет сам просмотрщик.
     in-out property <float> viewer-zoom: 1;
     in-out property <length> viewer-pan-x;
@@ -383,6 +389,7 @@ export global App {
     callback viewer-zoomed(float);
     callback viewer-close();
     callback viewer-play();
+    callback viewer-seek(float);
     callback viewer-forward();
     callback viewer-external();
 
