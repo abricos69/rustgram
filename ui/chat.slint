@@ -2,7 +2,7 @@
 // Шапка и поле ввода — плавающие «капсулы» поверх фона с точками.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, App, MessageItem, Seg } from "globals.slint";
+import { Theme, App, MessageItem, AlbumCell, Seg } from "globals.slint";
 import { IconButton, Avatar } from "widgets.slint";
 
 component MediaRow inherits Rectangle {
@@ -193,6 +193,98 @@ component MediaView inherits Rectangle {
             mouse-cursor: pointer;
             clicked => { App.voice-speed-next(); }
         }
+    }
+}
+
+/// Ячейка альбома: снимок или превью видео. Картинку просит сама, когда
+/// появляется на экране; декодируется она под размер ячейки.
+component AlbumCellView inherits Rectangle {
+    in property <AlbumCell> cell;
+    background: #00000030;
+    function want() {
+        if !root.cell.image-loaded && !root.cell.downloading {
+            App.request-image(root.cell.id);
+        }
+    }
+    init => { root.want(); }
+    changed cell => { root.want(); }
+    if root.cell.image-loaded: Image {
+        source: root.cell.image;
+        width: parent.width;
+        height: parent.height;
+        image-fit: cover;
+    }
+    if !root.cell.image-loaded && root.cell.has-thumb: Image {
+        source: root.cell.thumb;
+        width: parent.width;
+        height: parent.height;
+        image-fit: cover;
+    }
+    if !root.cell.image-loaded && !root.cell.has-thumb: Image {
+        source: @image-url("icons/tg/image.svg");
+        width: 32px;
+        colorize: #ffffff40;
+    }
+    if root.cell.video: Rectangle {
+        width: 40px;
+        height: 40px;
+        border-radius: 20px;
+        background: #00000080;
+        Image {
+            x: (parent.width - self.width) / 2 + 2px;
+            width: 18px;
+            colorize: white;
+            source: @image-url("icons/tg/play_filled.svg");
+        }
+    }
+    if root.cell.video && root.cell.duration != "": Rectangle {
+        x: 6px;
+        y: 6px;
+        width: dur.preferred-width + 12px;
+        height: 18px;
+        border-radius: 9px;
+        background: #00000080;
+        dur := Text {
+            text: root.cell.duration;
+            color: white;
+            font-size: 11px;
+        }
+    }
+    // Снимок удалён отправителем, а у нас сохранён.
+    if root.cell.deleted: Rectangle {
+        x: parent.width - self.width - 6px;
+        y: 6px;
+        width: gone.preferred-width + 12px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.danger-bg;
+        gone := Text {
+            text: "удалено";
+            color: white;
+            font-size: 11px;
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if root.cell.image-loaded || root.cell.video {
+                App.open-file(root.cell.id);
+            } else {
+                App.load-image(root.cell.id);
+            }
+        }
+    }
+}
+
+/// Альбом: ячейки на своих местах (раскладку считает Rust, `album.rs`).
+component AlbumView inherits Rectangle {
+    in property <MessageItem> m;
+    for c in root.m.album: AlbumCellView {
+        x: c.x;
+        y: c.y;
+        width: c.w;
+        height: c.h;
+        cell: c;
     }
 }
 
@@ -434,7 +526,7 @@ component Bubble inherits VerticalLayout {
     // Картинка ещё не загружена — просим её, как только строка появилась на экране:
     // ListView создаёт элементы только для видимых строк.
     function want-image() {
-        if root.m.has-image && !root.m.image-loaded && !root.m.downloading {
+        if root.m.has-image && !root.m.is-album && !root.m.image-loaded && !root.m.downloading {
             App.request-image(root.m.id);
         }
     }
@@ -445,9 +537,9 @@ component Bubble inherits VerticalLayout {
     private property <bool> img-only: root.m.has-image && root.m.text == "" && root.m.reply-id == 0 && root.m.fwd == "" && !root.m.show-sender;
     // Стикер (статичный, анимированный, видео) — без «пузыря».
     private property <bool> sticker: root.m.media-kind == 4 || root.m.media-kind == 9 || root.m.media-kind == 11;
-    // Кружок — тоже без «пузыря».
     private property <bool> round: root.m.media-kind == 12;
-    private property <bool> bare: (root.img-only && (root.sticker || root.round) && !root.m.deleted) || root.m.jumbo;
+    // Кружок и альбом без подписи — тоже без «пузыря» (между снимками альбома виден фон).
+    private property <bool> bare: (root.img-only && (root.sticker || root.round || root.m.is-album) && !root.m.deleted) || root.m.jumbo;
 
     // Кадр анимированного стикера — от общего тикера приложения (App.anim-tick):
     // все стикеры меняют кадр в одной перерисовке. Привязка вычисляется только
@@ -645,8 +737,9 @@ component Bubble inherits VerticalLayout {
                 if !root.m.compact && !root.m.jumbo && root.img-only: Rectangle {
                     width: root.m.img-w;
                     height: root.m.img-h;
-                    background: root.bare ? transparent : #00000030;
-                    MediaView {
+                    background: root.bare || root.m.is-album ? transparent : #00000030;
+                    if root.m.is-album: AlbumView { m: root.m; }
+                    if !root.m.is-album: MediaView {
                         m: root.m;
                         frame: root.frame;
                         sticker: root.sticker;
@@ -740,8 +833,9 @@ component Bubble inherits VerticalLayout {
                         height: root.m.img-h;
                         border-radius: 12px;
                         clip: true;
-                        background: root.sticker || root.round ? transparent : #00000030;
-                        MediaView {
+                        background: root.sticker || root.round || root.m.is-album ? transparent : #00000030;
+                        if root.m.is-album: AlbumView { m: root.m; }
+                        if !root.m.is-album: MediaView {
                             m: root.m;
                             frame: root.frame;
                             sticker: root.sticker;

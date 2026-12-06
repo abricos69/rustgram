@@ -16,7 +16,7 @@ use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
 use crate::tg::{self, AuthState, Cmd, Event, EventSink, Folder, HistoryMode, TgHandle};
 use crate::emoji::{self, EmojiLoader};
 use crate::{
-    App, AppWindow, ChatItem, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
+    AlbumCell, App, AppWindow, ChatItem, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
     RichLine, SearchItem, Seg, Tray, VersionItem,
 };
 
@@ -330,6 +330,26 @@ impl FeedModel {
 pub const STICKER: f32 = 180.0;
 /// Диаметр кружка в ленте (логические пиксели).
 pub const ROUND: f32 = 240.0;
+/// Альбом: ширина (как у фото в ленте), минимальная ширина ячейки, промежуток.
+const ALBUM_W: f32 = 360.0;
+const ALBUM_MIN: f32 = 100.0;
+const ALBUM_GAP: f32 = 2.0;
+
+/// Может быть ячейкой альбома: фото или видео с `grouped_id`.
+fn albumable(m: &MsgRow) -> bool {
+    m.grouped_id != 0 && matches!(m.media_kind, MediaKind::Photo | MediaKind::Video)
+}
+
+/// Ячейки альбома по размерам снимков.
+fn album_layout(members: &[&MsgRow]) -> Vec<crate::album::Rect> {
+    let sizes: Vec<(f32, f32)> = members.iter().map(|m| (m.media_w as f32, m.media_h as f32)).collect();
+    crate::album::layout(&sizes, ALBUM_W, ALBUM_MIN, ALBUM_GAP)
+}
+
+/// Длительность видео из подписи «Видео 0:15».
+fn video_dur(m: &MsgRow) -> &str {
+    m.media_desc.rsplit(' ').next().filter(|t| t.contains(':')).unwrap_or("")
+}
 /// Сколько памяти могут занимать сжатые кадры анимаций (всех чатов).
 const ANIM_BUDGET: usize = 64 << 20;
 
@@ -500,6 +520,8 @@ struct Ui {
     player: Option<crate::audio::Player>,
     /// Плеер кружков (видео по часам звука из `player`).
     rounds: Option<crate::round::Rounds>,
+    /// Для замера альбомов: картинок в кэше до открытия чата (число, байты).
+    bench_images: (usize, usize),
     /// Голосовое в плеере (чат, сообщение) и идёт ли звук.
     voice: Option<(i64, i32)>,
     voice_playing: bool,
@@ -722,6 +744,7 @@ pub fn setup(
         images: ImageCache::new(IMAGE_BUDGET),
         player: None,
         rounds: None,
+        bench_images: (0, 0),
         voice: None,
         voice_playing: false,
         voice_pending: None,
@@ -947,9 +970,30 @@ fn run_bench() {
                     perf::thread_cpu_ms() - ui_cpu.get(),
                     perf::rss_mb()
                 );
-                with_ui(|u| u.voice_stop());
+                with_ui(|u| {
+                    u.voice_stop();
+                    // Альбомы: строки собираются из ячеек, картинки — под размер ячеек.
+                    let before = (u.images.map.len(), u.images.bytes);
+                    u.demo_open(demo::ALBUMS);
+                    u.bench_images = before;
+                });
             }
-            61..=210 => {}
+            226 => {
+                let line = with_ui(|u| {
+                    let (n, bytes) = u.bench_images;
+                    let rows = u.shown.len();
+                    let cells: usize = u.msgs.iter().filter(|m| albumable(m)).count();
+                    format!(
+                        "albums chat: {rows} feed rows for {} messages ({cells} album cells), {} images decoded = {:.1} MB",
+                        u.msgs.len(),
+                        u.images.map.len().saturating_sub(n),
+                        u.images.bytes.saturating_sub(bytes) as f64 / 1048576.0
+                    )
+                })
+                .unwrap_or_default();
+                log::info!(target: "rustgram::perf", "{line}");
+            }
+            61..=226 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1086,7 +1130,8 @@ fn register_callbacks(app: &App<'_>) {
     cb!(on_load_image, |u, id| {
         if let Some(chat) = u.open {
             u.image_requested.insert((chat, id));
-            u.tg.send(Cmd::LoadImage { chat, id })
+            let max = u.album_cell_px(id).unwrap_or(0);
+            u.tg.send(Cmd::LoadImage { chat, id, max })
         }
     });
     cb!(on_request_image, |u, id| u.request_image(id));
@@ -1211,6 +1256,13 @@ impl Ui {
             "voices" => self.demo_open(demo::VOICES),
             "videos" => self.demo_open(demo::VIDEOS),
             "rounds" => self.demo_open(demo::ROUNDS),
+            "albums" => self.demo_open(demo::ALBUMS),
+            // Начало чата с альбомами: альбомы из 2 и 3 снимков.
+            "albums-top" => {
+                self.demo_open(demo::ALBUMS);
+                self.scroll_to(0, 1);
+                self.app().set_at_bottom(false);
+            }
             // Кружок играет (без звука) — для снимка: кадр видео и кольцо прогресса.
             "round-playing" => {
                 self.demo_open(demo::ROUNDS);
@@ -1483,25 +1535,39 @@ impl Ui {
             }
             Event::MsgDeleted { chat, ids, at } => {
                 if self.open == Some(chat) {
+                    // Из альбома ушёл снимок — строки ленты сдвигаются, проще собрать заново.
+                    let mut regroup = false;
                     for id in ids {
                         if let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) {
                             self.msgs[i].deleted_at = at;
                             if self.settings.show_deleted {
                                 self.refresh_row(id);
+                            } else if self.msgs[i].grouped_id != 0 {
+                                regroup = true;
                             } else {
                                 self.remove_row(id);
                             }
                         }
                     }
+                    if regroup {
+                        self.rebuild_messages(None);
+                    }
                 }
             }
             Event::MsgRemoved { chat, ids } => {
                 if self.open == Some(chat) {
+                    let mut regroup = false;
                     for id in ids {
                         if let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) {
-                            self.msgs.remove(i);
-                            self.remove_row(id);
+                            if self.msgs.remove(i).grouped_id != 0 {
+                                regroup = true;
+                            } else {
+                                self.remove_row(id);
+                            }
                         }
+                    }
+                    if regroup {
+                        self.rebuild_messages(None);
                     }
                 }
             }
@@ -1512,7 +1578,7 @@ impl Ui {
                     // Вытесненную картинку можно будет запросить снова.
                     self.image_requested.remove(&k);
                 }
-                if self.open == Some(chat) {
+                if self.open == Some(chat) && !self.refresh_album_cell(id) {
                     self.refresh_row(id);
                 }
             }
@@ -1947,13 +2013,19 @@ impl Ui {
         let chat = self.chats.get(&m.chat_id);
         let is_group = chat.is_some_and(|c| c.kind == ChatKind::Group);
         let new_day = prev.is_none_or(|p| dt(p.date).day_number() != dt(m.date).day_number());
+        // Альбом: одна строка, снимки — ячейками мозаики, подпись — из того
+        // сообщения альбома, где она есть, время и прочтение — по последнему.
+        let members = self.album_members(m);
+        let caption = members.iter().find(|x| !x.text.is_empty()).copied().unwrap_or(m);
+        let last = members.last().copied().unwrap_or(m);
+        let album = (!members.is_empty()).then(|| self.album_cells(&members));
         // Сообщение только из 1–3 эмодзи показываем крупно, как в Telegram.
         let jumbo = !m.service && m.media_kind == MediaKind::None && {
             use unicode_segmentation::UnicodeSegmentation;
             let gs: Vec<&str> = m.text.graphemes(true).filter(|g| !g.trim().is_empty()).collect();
             !gs.is_empty() && gs.len() <= 3 && gs.iter().all(|g| emoji::is_emoji(g))
         };
-        let lines = self.rich_lines(m, jumbo);
+        let lines = self.rich_lines(caption, jumbo);
         let show_sender = is_group
             && !m.out
             && !m.service
@@ -1988,7 +2060,10 @@ impl Ui {
         } else {
             None
         };
-        let (iw, ih) = fit_size(m.media_w, m.media_h, m.media_kind);
+        let (iw, ih) = match &album {
+            Some((_, w, h)) => (*w, *h),
+            None => fit_size(m.media_w, m.media_h, m.media_kind),
+        };
         let size = if m.media_size > 0 { tg::format_size(m.media_size) } else { String::new() };
         let missed_call = m.media_kind == MediaKind::Call && m.media_h == 1;
         let (title, sub) = match m.media_kind {
@@ -2004,15 +2079,13 @@ impl Ui {
             MediaKind::Gif => ("GIF".into(), size),
             MediaKind::Round => (fmt_dur(voice_secs(m)), size),
             // Метка на превью: длительность из подписи «Видео 0:15».
-            MediaKind::Video => {
-                let dur = m.media_desc.rsplit(' ').next().filter(|t| t.contains(':')).unwrap_or("");
-                (dur.to_string(), size)
-            }
+            MediaKind::Video => (video_dur(m).to_string(), size),
             MediaKind::Photo => ("Фото".into(), size),
             MediaKind::AnimatedSticker | MediaKind::VideoSticker => (m.media_desc.clone(), String::new()),
             _ => (m.media_desc.clone(), size),
         };
-        let read = m.out && chat.is_some_and(|c| c.read_outbox >= m.id);
+        let read = m.out && chat.is_some_and(|c| c.read_outbox >= last.id);
+        let deleted = if members.is_empty() { m.deleted_at != 0 } else { members.iter().all(|x| x.deleted_at != 0) };
 
         MessageItem {
             id: m.id,
@@ -2022,11 +2095,11 @@ impl Ui {
             sender: ss(&m.sender_name),
             sender_color: name_color_for(m.sender_id),
             show_sender,
-            text: ss(&m.text),
-            time: ss(fmt_time(m.date)),
-            edited: m.edit_date != 0,
-            edits: m.edits,
-            deleted: m.deleted_at != 0,
+            text: ss(&caption.text),
+            time: ss(fmt_time(last.date)),
+            edited: caption.edit_date != 0,
+            edits: caption.edits,
+            deleted,
             deleted_time: ss(if m.deleted_at != 0 { fmt_short(m.deleted_at) } else { String::new() }),
             fwd: ss(&m.fwd_from),
             reply_id: m.reply_to,
@@ -2036,7 +2109,13 @@ impl Ui {
             media_title: ss(title),
             media_sub: ss(sub),
             has_image,
-            image_loaded: image.is_some() || anim.is_some(),
+            // У альбома картинки — в ячейках, строка их не запрашивает.
+            image_loaded: image.is_some() || anim.is_some() || album.is_some(),
+            is_album: album.is_some(),
+            album: match album {
+                Some((cells, _, _)) => ModelRc::new(VecModel::from(cells)),
+                None => ModelRc::default(),
+            },
             anim: anim.is_some(),
             anim_frames: anim.map(|a| a.0).unwrap_or(1),
             anim_ms: anim.map(|a| a.1).unwrap_or(33),
@@ -2055,7 +2134,7 @@ impl Ui {
                 || (has_image && image.is_none() && self.image_requested.contains(&key)),
             downloaded: !m.media_path.is_empty(),
             read,
-            highlight: self.highlight.is_some_and(|(h, _)| h == m.id),
+            highlight: self.highlight.is_some_and(|(h, _)| h == m.id || members.iter().any(|x| x.id == h)),
             compact: !jumbo
                 && m.media_kind == MediaKind::None
                 && m.reply_to == 0
@@ -2073,26 +2152,20 @@ impl Ui {
         }
     }
 
-    fn visible_msgs(&self) -> Vec<&MsgRow> {
-        self.msgs
-            .iter()
-            .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
-            .collect()
-    }
-
     /// Перестроить ленту целиком; `scroll_to` — строка, к которой прокрутить.
     /// Перестроить ленту целиком; `scroll` — (строка, режим прокрутки):
     /// 0 — вниз, 1 — показать строку, 2 — удержать строку после подгрузки старых.
     fn rebuild_messages(&mut self, scroll: Option<(usize, i32)>) {
         let _span = crate::perf::Span::new("feed.rebuild", self.msgs.len());
-        let visible = self.visible_msgs();
-        let mut items = Vec::with_capacity(visible.len());
-        let mut prev: Option<&MsgRow> = None;
-        for m in &visible {
-            items.push(self.build_item(m, prev));
-            prev = Some(m);
+        let mut items = Vec::with_capacity(self.msgs.len());
+        let mut ids = Vec::with_capacity(self.msgs.len());
+        for (i, m) in self.msgs.iter().enumerate() {
+            if !self.visible(m) || self.in_album_tail(i) {
+                continue;
+            }
+            items.push(self.build_item(m, self.prev_visible(i)));
+            ids.push(m.id);
         }
-        let ids: Vec<i32> = visible.iter().map(|m| m.id).collect();
         self.shown = ids;
         self.msg_model.set_vec(items);
         if let Some((row, mode)) = scroll {
@@ -2191,11 +2264,12 @@ impl Ui {
                 let (w, h) = ((360.0 * scale) as u32, (380.0 * scale) as u32);
                 let path = tg::media_cache_path(chat, id, kind);
                 crate::video::decode_gif(chat, id, path, w, h, self.sink.clone());
-            } else if kind == MediaKind::Video {
+            } else if matches!(kind, MediaKind::Video | MediaKind::Photo) {
                 self.image_requested.insert(key);
                 let sink = self.sink.clone();
+                let max = self.album_cell_px(id).unwrap_or(640);
                 std::thread::spawn(move || {
-                    if let Some(buf) = tg::decode_image(&tg::media_cache_path(chat, id, kind), 640, false) {
+                    if let Some(buf) = tg::decode_image(&tg::media_cache_path(chat, id, kind), max, false) {
                         sink.send(Event::Image { chat, id, buf });
                     }
                 });
@@ -2239,7 +2313,8 @@ impl Ui {
             self.tg.send(Cmd::SetStickerSize(px));
         }
         self.image_requested.insert(key);
-        self.tg.send(Cmd::LoadImage { chat, id });
+        let max = self.album_cell_px(id).unwrap_or(0);
+        self.tg.send(Cmd::LoadImage { chat, id, max });
     }
 
     /// Размытое превью из stripped-байтов сообщения (кэшируется на время открытого чата).
@@ -2411,7 +2486,9 @@ impl Ui {
         app.set_voice_time(ss(format!("{} / {}", fmt_dur(pos_ms / 1000), fmt_dur(dur_ms / 1000))));
     }
 
+    /// Перестроить строку ленты, где показано сообщение `id` (у ячейки альбома — строку альбома).
     fn refresh_row(&self, id: i32) {
+        let id = self.row_of(id);
         let Some(idx) = self.shown.iter().position(|x| *x == id) else { return };
         let Ok(i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return };
         let prev = self.prev_visible(i);
@@ -2422,10 +2499,135 @@ impl Ui {
     }
 
     fn prev_visible(&self, i: usize) -> Option<&MsgRow> {
-        self.msgs[..i]
-            .iter()
-            .rev()
-            .find(|m| self.settings.show_deleted || m.deleted_at == 0)
+        self.prev_visible_idx(i).map(|j| &self.msgs[j])
+    }
+
+    /// Сообщение видно в ленте (удалённые — по настройке).
+    fn visible(&self, m: &MsgRow) -> bool {
+        self.settings.show_deleted || m.deleted_at == 0
+    }
+
+    fn prev_visible_idx(&self, i: usize) -> Option<usize> {
+        (0..i).rev().find(|&j| self.visible(&self.msgs[j]))
+    }
+
+    /// `msgs[i]` продолжает альбом: своей строки у него нет — он ячейка в строке
+    /// первого сообщения альбома.
+    fn in_album_tail(&self, i: usize) -> bool {
+        let m = &self.msgs[i];
+        albumable(m) && self.prev_visible(i).is_some_and(|p| albumable(p) && p.grouped_id == m.grouped_id)
+    }
+
+    /// Строка ленты, в которой показано сообщение: оно само или начало его альбома.
+    fn row_of(&self, id: i32) -> i32 {
+        let Ok(mut i) = self.msgs.binary_search_by_key(&id, |m| m.id) else { return id };
+        while self.in_album_tail(i) {
+            match self.prev_visible_idx(i) {
+                Some(j) => i = j,
+                None => break,
+            }
+        }
+        self.msgs[i].id
+    }
+
+    /// Видимые сообщения альбома, который начинается с `m` (пусто — это не альбом).
+    fn album_members(&self, m: &MsgRow) -> Vec<&MsgRow> {
+        if !albumable(m) {
+            return Vec::new();
+        }
+        let Ok(i) = self.msgs.binary_search_by_key(&m.id, |x| x.id) else { return Vec::new() };
+        let mut out = vec![&self.msgs[i]];
+        for x in self.msgs[i + 1..].iter().filter(|x| self.visible(x)) {
+            if !albumable(x) || x.grouped_id != m.grouped_id {
+                break;
+            }
+            out.push(x);
+        }
+        if out.len() < 2 {
+            out.clear();
+        }
+        out
+    }
+
+    /// Сообщения, на которые действует команда строки: весь альбом или одно.
+    fn album_ids(&self, id: i32) -> Vec<i32> {
+        let members = self.find(id).map(|m| self.album_members(m)).unwrap_or_default();
+        if members.is_empty() { vec![id] } else { members.iter().map(|m| m.id).collect() }
+    }
+
+    /// Сообщение с подписью альбома (правка, история правок, копирование текста).
+    fn caption_id(&self, id: i32) -> i32 {
+        let members = self.find(id).map(|m| self.album_members(m)).unwrap_or_default();
+        members.iter().find(|m| !m.text.is_empty()).map(|m| m.id).unwrap_or(id)
+    }
+
+    /// id строк ленты: видимые сообщения без продолжений альбомов.
+    fn row_ids(&self) -> Vec<i32> {
+        (0..self.msgs.len())
+            .filter(|&i| self.visible(&self.msgs[i]) && !self.in_album_tail(i))
+            .map(|i| self.msgs[i].id)
+            .collect()
+    }
+
+    /// Ячейки альбома и его размер.
+    fn album_cells(&self, members: &[&MsgRow]) -> (Vec<AlbumCell>, f32, f32) {
+        let rects = album_layout(members);
+        let (w, h) = crate::album::bounds(&rects);
+        let cells = members.iter().zip(&rects).map(|(m, r)| self.album_cell(m, r)).collect();
+        (cells, w, h)
+    }
+
+    fn album_cell(&self, m: &MsgRow, r: &crate::album::Rect) -> AlbumCell {
+        let key = (m.chat_id, m.id);
+        let image = self.images.get(&key);
+        let thumb = if image.is_none() && !m.thumb.is_empty() { self.thumb_image(m) } else { None };
+        let video = m.media_kind == MediaKind::Video;
+        AlbumCell {
+            id: m.id,
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            video,
+            duration: ss(if video { video_dur(m) } else { "" }),
+            downloading: self.downloading.contains(&key) || (image.is_none() && self.image_requested.contains(&key)),
+            deleted: m.deleted_at != 0,
+            image_loaded: image.is_some(),
+            image: image.unwrap_or_default(),
+            has_thumb: thumb.is_some(),
+            thumb: thumb.unwrap_or_default(),
+        }
+    }
+
+    /// Картинка пришла для ячейки альбома: обновить только эту ячейку, а не строку.
+    fn refresh_album_cell(&self, id: i32) -> bool {
+        let lead = self.row_of(id);
+        let Some(idx) = self.shown.iter().position(|x| *x == lead) else { return false };
+        let Some(item) = self.msg_model.row_data(idx).filter(|it| it.is_album) else { return false };
+        let Some((ci, old)) = (0..item.album.row_count())
+            .filter_map(|c| item.album.row_data(c).map(|x| (c, x)))
+            .find(|(_, x)| x.id == id)
+        else {
+            return false;
+        };
+        let Some(m) = self.find(id) else { return false };
+        let r = crate::album::Rect { x: old.x, y: old.y, w: old.w, h: old.h };
+        item.album.set_row_data(ci, self.album_cell(m, &r));
+        true
+    }
+
+    /// Сколько пикселей нужно картинке ячейки альбома по длинной стороне, чтобы
+    /// закрыть ячейку без растяжения (`None` — сообщение не в альбоме).
+    fn album_cell_px(&self, id: i32) -> Option<u32> {
+        let lead = self.find(self.row_of(id))?;
+        let members = self.album_members(lead);
+        let i = members.iter().position(|m| m.id == id)?;
+        let r = album_layout(&members)[i];
+        let m = members[i];
+        let scale = self.window.window().scale_factor();
+        let (iw, ih) = (m.media_w.max(1) as f32, m.media_h.max(1) as f32);
+        let cover = (r.w * scale / iw).max(r.h * scale / ih);
+        Some(((cover * iw.max(ih)).ceil() as u32).clamp(64, 640))
     }
 
     fn remove_row(&mut self, id: i32) {
@@ -2473,19 +2675,20 @@ impl Ui {
                 self.msgs = all;
                 let was_empty = self.shown.is_empty();
                 let at_bottom = self.app().get_at_bottom();
-                let new_ids: Vec<i32> = self.visible_msgs().iter().map(|m| m.id).collect();
+                let new_ids = self.row_ids();
                 let n = new_ids.len();
                 let old_n = self.shown.len();
                 if !was_empty && n >= old_n && new_ids[..old_n] == self.shown[..] {
                     // Та же лента (плюс, возможно, новые в конце) — обычный ответ сервера
                     // после показа локальной копии. Обновляем только изменившиеся строки.
                     let _span = crate::perf::Span::new("feed.patch", n);
+                    // Изменились — и новые сообщения альбомов: их ячейки дописываются
+                    // в уже показанную строку альбома.
                     let changed: Vec<i32> = self.msgs[split..]
                         .iter()
-                        .filter(|m| {
-                            old_tail
-                                .binary_search_by_key(&m.id, |o| o.id)
-                                .is_ok_and(|i| old_tail[i] != **m)
+                        .filter(|m| match old_tail.binary_search_by_key(&m.id, |o| o.id) {
+                            Ok(i) => old_tail[i] != **m,
+                            Err(_) => m.grouped_id != 0,
                         })
                         .map(|m| m.id)
                         .collect();
@@ -2528,23 +2731,31 @@ impl Ui {
                 // Строим только новые строки и вставляем их в начало одним уведомлением.
                 let mut items = Vec::new();
                 let mut ids = Vec::new();
-                let mut prev: Option<&MsgRow> = None;
-                for m in self.msgs[..n_older]
-                    .iter()
-                    .filter(|m| self.settings.show_deleted || m.deleted_at == 0)
-                {
-                    items.push(self.build_item(m, prev));
+                for (i, m) in self.msgs[..n_older].iter().enumerate() {
+                    if !self.visible(m) || self.in_album_tail(i) {
+                        continue;
+                    }
+                    items.push(self.build_item(m, self.prev_visible(i)));
                     ids.push(m.id);
-                    prev = Some(m);
                 }
-                let added = ids.len();
+                let mut added = ids.len();
                 let old_first = self.shown.first().copied();
                 self.shown.splice(0..0, ids);
                 self.msg_model.prepend(items);
-                // У бывшего первого сообщения появился предшественник:
-                // разделитель дня и подпись отправителя могли измениться.
-                if let Some(id) = old_first {
-                    self.refresh_row(id);
+                match old_first {
+                    // Граница страниц разрезала альбом: бывшая первая строка — его
+                    // продолжение, а весь альбом уже в последней подгруженной строке.
+                    Some(id) if self.row_of(id) != id => {
+                        if added < self.shown.len() {
+                            self.shown.remove(added);
+                            self.msg_model.remove(added);
+                        }
+                        added = added.saturating_sub(1);
+                    }
+                    // У бывшего первого сообщения появился предшественник:
+                    // разделитель дня и подпись отправителя могли измениться.
+                    Some(id) => self.refresh_row(id),
+                    None => {}
                 }
                 // Держим на экране то же сообщение, что было первым.
                 self.scroll_to(added, 2);
@@ -2553,11 +2764,8 @@ impl Ui {
                 self.detached = true;
                 self.msgs = msgs;
                 self.highlight = Some((target, Instant::now()));
-                let row = self
-                    .visible_msgs()
-                    .iter()
-                    .position(|m| m.id >= target)
-                    .unwrap_or(0);
+                let lead = self.msgs.iter().find(|m| m.id >= target && self.visible(m)).map(|m| self.row_of(m.id));
+                let row = lead.and_then(|l| self.row_ids().iter().position(|&x| x == l)).unwrap_or(0);
                 self.rebuild_messages(Some((row, 1)));
                 self.app().set_at_bottom(false);
             }
@@ -2582,9 +2790,14 @@ impl Ui {
                     self.msgs.push(row);
                     if visible {
                         let last = self.msgs.len() - 1;
-                        let item = self.build_item(&self.msgs[last], self.prev_visible(last));
-                        self.shown.push(self.msgs[last].id);
-                        self.msg_model.push(item);
+                        if self.in_album_tail(last) {
+                            // Следующий снимок альбома — ячейка в строке альбома.
+                            self.refresh_row(self.msgs[last].id);
+                        } else {
+                            let item = self.build_item(&self.msgs[last], self.prev_visible(last));
+                            self.shown.push(self.msgs[last].id);
+                            self.msg_model.push(item);
+                        }
                     }
                     if is_new && (at_bottom || out) {
                         self.scroll_bottom();
@@ -2654,7 +2867,8 @@ impl Ui {
 
     fn goto_message(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
-        if let Some(row) = self.shown.iter().position(|x| *x == id) {
+        let row_id = self.row_of(id);
+        if let Some(row) = self.shown.iter().position(|x| *x == row_id) {
             self.highlight = Some((id, Instant::now()));
             self.refresh_row(id);
             self.scroll_to(row, 1);
@@ -2725,7 +2939,7 @@ impl Ui {
                 .find(|m| m.out && m.deleted_at == 0 && !m.service)
                 .cloned()
         } else {
-            self.find(id).cloned()
+            self.find(self.caption_id(id)).cloned()
         };
         let Some(m) = target else { return };
         if !m.out {
@@ -2744,21 +2958,25 @@ impl Ui {
     fn delete(&mut self, id: i32, revoke: bool) {
         let Some(chat) = self.open else { return };
         let Some(m) = self.find(id).cloned() else { return };
+        // Строка альбома удаляет весь альбом, как в Telegram.
+        let ids = self.album_ids(id);
         if m.deleted_at != 0 {
             // Сообщение уже удалено на сервере — убираем только нашу копию.
-            self.store.remove_messages(Some(chat), &[id]);
-            if let Ok(i) = self.msgs.binary_search_by_key(&id, |x| x.id) {
-                self.msgs.remove(i);
+            self.store.remove_messages(Some(chat), &ids);
+            self.msgs.retain(|x| !ids.contains(&x.id));
+            if m.grouped_id != 0 {
+                self.rebuild_messages(None);
+            } else {
+                self.remove_row(id);
             }
-            self.remove_row(id);
             self.update_stats();
             return;
         }
-        self.tg.send(Cmd::Delete { chat, ids: vec![id], revoke });
+        self.tg.send(Cmd::Delete { chat, ids, revoke });
     }
 
     fn copy_text(&self, id: i32) {
-        let Some(m) = self.find(id) else { return };
+        let Some(m) = self.find(self.caption_id(id)) else { return };
         let text = if m.text.is_empty() { m.media_desc.clone() } else { m.text.clone() };
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
             Ok(()) => self.toast("Текст скопирован", false),
@@ -2769,7 +2987,7 @@ impl Ui {
     fn start_forward(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
         self.forward_from = chat;
-        self.forward_ids = vec![id];
+        self.forward_ids = self.album_ids(id);
         self.fill_forward("");
         self.app().set_forward_open(true);
     }
@@ -3054,6 +3272,7 @@ impl Ui {
 
     fn show_versions(&mut self, id: i32) {
         let Some(chat) = self.open else { return };
+        let id = self.caption_id(id);
         let Some(m) = self.find(id).cloned() else { return };
         let mut items: Vec<VersionItem> = self
             .store

@@ -14,6 +14,8 @@ pub const VOICES: i64 = 1007;
 pub const VIDEOS: i64 = 1008;
 /// Чат с кружками.
 pub const ROUNDS: i64 = 1009;
+/// Чат с альбомами.
+pub const ALBUMS: i64 = 1010;
 
 /// Кружок для демо: MP4 H.264 384×384 + AAC, звук — демо-голосовое, а полоса
 /// на картинке пульсирует с его громкостью (видно, совпадают ли звук и видео). 11 с, 100 КБ.
@@ -80,6 +82,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_voices(store));
     chats.push(seed_videos(store));
     chats.push(seed_rounds(store));
+    chats.push(seed_albums(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -158,6 +161,9 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(ROUNDS, 2).is_none() {
             store.upsert_chats(&[seed_rounds(store)]);
         }
+        if store.get_message(ALBUMS, 2).is_none() {
+            store.upsert_chats(&[seed_albums(store)]);
+        }
         if store.get_message(STICKERS, 10).is_none() {
             store.upsert_chats(&[seed_stickers(store)]);
         }
@@ -183,6 +189,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_voices(store));
     chats.push(seed_videos(store));
     chats.push(seed_rounds(store));
+    chats.push(seed_albums(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -371,6 +378,98 @@ fn seed_rounds(store: &Store) -> ChatRow {
     }
     store.upsert_messages(&msgs, false);
     chat(ROUNDS, "Кружки", ChatKind::User, "📹 Видеосообщение", 400, 0)
+}
+
+/// Альбомы из 2, 3, 4 (с видео) и 7 снимков разных пропорций — как раскладывает Telegram.
+fn seed_albums(store: &Store) -> ChatRow {
+    const LAND: (u32, u32) = (960, 640);
+    const PORT: (u32, u32) = (640, 960);
+    const SQ: (u32, u32) = (800, 800);
+    const PANO: (u32, u32) = (1200, 500);
+    // (id, исходящее, альбом, размер, видео, подпись)
+    let items: &[(i32, bool, i64, (u32, u32), bool, &str)] = &[
+        (2, false, 9001, LAND, false, ""),
+        (3, false, 9001, LAND, false, ""),
+        (4, true, 9002, PORT, false, "Вид из окна 🏔"),
+        (5, true, 9002, LAND, false, ""),
+        (6, true, 9002, LAND, false, ""),
+        (7, false, 9003, LAND, false, ""),
+        (8, false, 9003, SQ, false, ""),
+        (9, false, 9003, PORT, false, ""),
+        (10, false, 9003, SQ, true, ""),
+        (11, false, 9004, PANO, false, "Семь снимков: раскладка — как в Telegram"),
+        (12, false, 9004, PORT, false, ""),
+        (13, false, 9004, SQ, false, ""),
+        (14, false, 9004, LAND, false, ""),
+        (15, false, 9004, PORT, false, ""),
+        (16, false, 9004, LAND, false, ""),
+        (17, false, 9004, SQ, false, ""),
+    ];
+    let mut msgs = vec![msg(ALBUMS, 1, false, "Альбомы", 1_000, "Несколько фото и видео одним сообщением 👇")];
+    for &(id, out, group, (w, h), video, text) in items {
+        let mut m = msg(ALBUMS, id, out, if out { "Вы" } else { "Альбомы" }, 900 - id as i64 * 20, text);
+        m.grouped_id = group;
+        m.media_w = w as i32;
+        m.media_h = h as i32;
+        m.media_kind = if video { MediaKind::Video } else { MediaKind::Photo };
+        m.media_desc = if video { "Видео 0:03".into() } else { "Фото".into() };
+        let path = crate::tg::media_cache_path(ALBUMS, id, m.media_kind);
+        if !path.exists() {
+            let _ = std::fs::write(&path, demo_photo(id as u32, w, h));
+        }
+        m.media_size = std::fs::metadata(&path).map(|f| f.len() as i64).unwrap_or(0);
+        if video {
+            let clip = crate::config::media_dir().join(format!("{ALBUMS}_{id}.mp4"));
+            if !clip.exists() {
+                let _ = std::fs::write(&clip, DEMO_GIF);
+            }
+            m.media_path = clip.to_string_lossy().into_owned();
+        }
+        msgs.push(m);
+    }
+    msgs.push(msg(ALBUMS, 18, true, "Вы", 500, "Красиво! Каждый снимок открывается по клику"));
+    store.upsert_messages(&msgs, false);
+    chat(ALBUMS, "Альбомы", ChatKind::User, "Вы: Красиво! Каждый снимок открывается по клику", 380, 0)
+}
+
+/// Демо-«фотография»: небо, солнце, два хребта гор и вода, цвета — от `seed`. JPEG.
+fn demo_photo(seed: u32, w: u32, h: u32) -> Vec<u8> {
+    let palettes = [
+        ([38, 52, 110], [250, 160, 120], [60, 40, 90], [30, 24, 60]),
+        ([40, 110, 190], [190, 225, 250], [60, 110, 90], [30, 70, 60]),
+        ([20, 24, 60], [120, 70, 160], [50, 40, 100], [20, 18, 50]),
+        ([90, 150, 210], [250, 210, 150], [140, 90, 80], [80, 50, 60]),
+        ([25, 70, 110], [120, 200, 210], [40, 90, 110], [20, 50, 70]),
+    ];
+    let (top, horizon, far, near) = palettes[seed as usize % palettes.len()];
+    let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+        std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t.clamp(0.0, 1.0)) as u8)
+    };
+    let (fw, fh) = (w as f32, h as f32);
+    let phase = seed as f32 * 1.7;
+    let (sun_x, sun_y, sun_r) = (fw * (0.25 + 0.5 * ((seed * 37 % 100) as f32 / 100.0)), fh * 0.42, fw.min(fh) * 0.08);
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        let (fx, fy) = (x as f32, y as f32);
+        let ridge = |amp: f32, base: f32, freq: f32, p: f32| {
+            fh * base - fh * amp * (0.6 * (fx / fw * freq + p).sin() + 0.4 * (fx / fw * freq * 2.3 + p * 1.9).sin()).abs()
+        };
+        let water = fh * 0.82;
+        let px = if fy > water {
+            mix(near, horizon, 0.25 + 0.15 * ((fy - water) * 0.35).sin())
+        } else if fy > ridge(0.18, 0.80, 7.0, phase + 2.0) {
+            near
+        } else if fy > ridge(0.25, 0.66, 4.0, phase) {
+            mix(far, horizon, (fy - fh * 0.4) / fh)
+        } else if (fx - sun_x).powi(2) + (fy - sun_y).powi(2) < sun_r * sun_r {
+            [255, 236, 200]
+        } else {
+            mix(top, horizon, fy / (fh * 0.66))
+        };
+        image::Rgb(px)
+    });
+    let mut jpeg = Vec::new();
+    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82).encode_image(&img);
+    jpeg
 }
 
 /// Аватарки для демо-чатов в кэше (`demo-big-cache.db`): JPEG 160×160, как у Telegram.

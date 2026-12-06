@@ -68,6 +68,23 @@ export struct RichLine {
     w: length,
 }
 
+// Ячейка альбома: снимок или видео; координаты — внутри альбома.
+export struct AlbumCell {
+    id: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    video: bool,
+    duration: string,
+    image-loaded: bool,
+    image: image,
+    has-thumb: bool,
+    thumb: image,
+    downloading: bool,
+    deleted: bool,
+}
+
 export struct MessageItem {
     id: int,
     out: bool,
@@ -118,6 +135,9 @@ export struct MessageItem {
     jumbo: bool,
     // Голосовое: высоты столбиков волны (0..1).
     wave: [float],
+    // Альбом: несколько фото и видео одной строкой (мозаика по алгоритму Telegram).
+    is-album: bool,
+    album: [AlbumCell],
 }
 
 export struct EmojiCell {

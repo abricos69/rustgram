@@ -3,14 +3,14 @@
 // Roboto — шрифт Telegram Web: ровные метрики, текст в «капсулах» стоит по центру.
 import "fonts/Roboto.ttf";
 
-import { Theme, App, ChatItem, FolderItem, MessageItem, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine } from "globals.slint";
+import { Theme, App, ChatItem, FolderItem, MessageItem, AlbumCell, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine } from "globals.slint";
 import { LoginScreen } from "login.slint";
 import { Sidebar } from "sidebar.slint";
 import { ChatPane } from "chat.slint";
 import { DeletedLogDialog, VersionsDialog, ForwardDialog, ConfirmReadAll, SearchPanel } from "dialogs.slint";
 import { ProfilePanel, PickerPanel, PhotoViewer } from "panels.slint";
 
-export { Theme, App, ChatItem, FolderItem, MessageItem, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine }
+export { Theme, App, ChatItem, FolderItem, MessageItem, AlbumCell, SearchItem, VersionItem, EmojiRow, EmojiCell, PickRow, PickCell, Seg, RichLine }
 
 /// Иконка в системном трее.
 export component Tray inherits SystemTrayIcon {

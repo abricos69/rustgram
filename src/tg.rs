@@ -57,7 +57,9 @@ pub enum Cmd {
     MarkRead(i64),
     ReadAll,
     Download { chat: i64, id: i32, open: bool },
-    LoadImage { chat: i64, id: i32 },
+    /// Картинка сообщения для ленты; `max` — длинная сторона после декодирования
+    /// (0 — обычная, 640 px; у ячеек альбома — по размеру ячейки).
+    LoadImage { chat: i64, id: i32, max: u32 },
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
@@ -279,7 +281,7 @@ struct Shared {
     sticker_px: std::sync::atomic::AtomicU32,
     /// Очередь картинок для ленты: обслуживается с конца (LIFO), чтобы первым
     /// грузилось то, что пользователь видит сейчас, а не то, что уже пролистал.
-    image_queue: Mutex<Vec<(i64, i32)>>,
+    image_queue: Mutex<Vec<(i64, i32, u32)>>,
     /// Чаты, история которых сейчас скачивается целиком.
     syncing: Mutex<HashSet<i64>>,
     /// Документы стикеров и GIF для панели (индекс = id в интерфейсе).
@@ -886,9 +888,9 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::SetStickerSize(px) => ctx.sh.sticker_px.store(px, Ordering::Relaxed),
         Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
         Cmd::MarkListened { chat, id } => mark_listened(&ctx, chat, id).await,
-        Cmd::LoadImage { chat, id } => {
+        Cmd::LoadImage { chat, id, max } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
-                q.push((chat, id));
+                q.push((chat, id, max));
             }
             load_next_image(&ctx).await
         }
@@ -2332,14 +2334,14 @@ impl Downloadable for StoredFile {
 /// Взять из очереди самую свежую картинку и загрузить её.
 async fn load_next_image(ctx: &Ctx) {
     let Ok(_permit) = ctx.sh.images.acquire().await else { return };
-    let Some((chat, id)) = ctx.sh.image_queue.lock().ok().and_then(|mut q| q.pop()) else {
+    let Some((chat, id, max)) = ctx.sh.image_queue.lock().ok().and_then(|mut q| q.pop()) else {
         return;
     };
     // Чат уже закрыт — не тратим сеть; при повторном открытии запрос придёт снова.
     if chat != ctx.sh.open_chat.load(Ordering::Relaxed) {
         return;
     }
-    load_image(ctx, chat, id).await;
+    load_image(ctx, chat, id, max).await;
 }
 
 /// Скачать файл сообщения в кэш медиа, если его там ещё нет. Возвращает путь.
@@ -2391,7 +2393,7 @@ async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
     finish(&tmp)
 }
 
-async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
+async fn load_image(ctx: &Ctx, chat: i64, id: i32, max: u32) {
     let Some(row) = ctx.store.get_message(chat, id) else { return };
     let Some(cache) = fetch_to_cache(ctx, &row).await else { return };
     if row.media_kind == MediaKind::Gif {
@@ -2424,7 +2426,11 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32) {
         }
         return;
     }
-    let max = if row.media_kind == MediaKind::Sticker { 192 } else { 640 };
+    let max = match row.media_kind {
+        MediaKind::Sticker => 192,
+        _ if max > 0 => max,
+        _ => 640,
+    };
     let path = cache.clone();
     if let Ok(Some(buf)) = tokio::task::spawn_blocking(move || decode_image(&path, max, false)).await {
         ctx.sink.send(Event::Image { chat, id, buf });
