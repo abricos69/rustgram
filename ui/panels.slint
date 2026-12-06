@@ -578,77 +578,303 @@ export component PickerPanel inherits Rectangle {
 // ═══════════════════════════ просмотр фото ═══════════════════════════
 
 export component PhotoViewer inherits Rectangle {
-    background: #000000e8;
-    TouchArea {
-        clicked => { App.viewer-open = false; }
+    background: #000000f0;
+    // Поля — те же, что VIEWER_* в ui.rs (по ним считается нужная чёткость).
+    property <length> side: 68px;
+    property <length> top: 64px;
+    property <length> bottom: App.viewer-caption != "" ? 72px : 24px;
+    property <length> area-w: root.width - 2 * root.side;
+    property <length> area-h: root.height - root.top - root.bottom;
+    property <length> cx: root.width / 2;
+    property <length> cy: root.top + root.area-h / 2;
+    // Пиксель снимка — логический пиксель; больше 1:1 без зума не растягиваем.
+    property <length> iw: Math.max(App.viewer-w, 1) * 1px;
+    property <length> ih: Math.max(App.viewer-h, 1) * 1px;
+    property <float> fit: Math.min(Math.min(root.area-w / root.iw, root.area-h / root.ih), 1);
+    property <length> img-w: root.iw * root.fit * App.viewer-zoom;
+    property <length> img-h: root.ih * root.fit * App.viewer-zoom;
+    // Для зума и перетаскивания.
+    property <float> nz;
+    property <length> px;
+    property <length> py;
+    property <length> start-x;
+    property <length> start-y;
+    property <bool> dragged;
+
+    // Снимок не уезжает дальше своих краёв.
+    function clamp-pan() {
+        App.viewer-pan-x = Math.clamp(App.viewer-pan-x, -Math.max(0px, (root.img-w - root.area-w) / 2), Math.max(0px, (root.img-w - root.area-w) / 2));
+        App.viewer-pan-y = Math.clamp(App.viewer-pan-y, -Math.max(0px, (root.img-h - root.area-h) / 2), Math.max(0px, (root.img-h - root.area-h) / 2));
     }
+
+    // Зум вокруг точки (mx, my): она остаётся под курсором.
+    function zoom-at(z: float, mx: length, my: length) {
+        root.nz = Math.clamp(z, 1, 8);
+        root.px = mx - root.cx;
+        root.py = my - root.cy;
+        App.viewer-pan-x = root.px - (root.px - App.viewer-pan-x) * root.nz / App.viewer-zoom;
+        App.viewer-pan-y = root.py - (root.py - App.viewer-pan-y) * root.nz / App.viewer-zoom;
+        App.viewer-zoom = root.nz;
+        root.clamp-pan();
+        App.viewer-zoomed(root.nz);
+    }
+
+    function on-image(mx: length, my: length) -> bool {
+        return Math.abs(mx - root.cx - App.viewer-pan-x) <= root.img-w / 2 && Math.abs(my - root.cy - App.viewer-pan-y) <= root.img-h / 2;
+    }
+
     if App.viewer-loaded: Image {
+        x: root.cx + App.viewer-pan-x - root.img-w / 2;
+        y: root.cy + App.viewer-pan-y - root.img-h / 2;
+        width: root.img-w;
+        height: root.img-h;
         source: App.viewer-image;
-        width: parent.width - 80px;
-        height: parent.height - 140px;
-        image-fit: contain;
+        image-fit: fill;
     }
     if !App.viewer-loaded: Text {
         text: "Загрузка…";
         color: Theme.text-dim;
     }
-    HorizontalLayout {
+
+    // Колесо — зум, перетаскивание — сдвиг, двойной щелчок — 1× / 2,5×,
+    // щелчок мимо снимка — закрыть.
+    TouchArea {
+        mouse-cursor: App.viewer-zoom > 1.01 ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.dragged = false;
+                root.start-x = App.viewer-pan-x;
+                root.start-y = App.viewer-pan-y;
+            }
+        }
+        moved => {
+            if Math.abs(self.mouse-x - self.pressed-x) > 4px || Math.abs(self.mouse-y - self.pressed-y) > 4px {
+                root.dragged = true;
+            }
+            if self.pressed && App.viewer-zoom > 1.01 {
+                App.viewer-pan-x = root.start-x + self.mouse-x - self.pressed-x;
+                App.viewer-pan-y = root.start-y + self.mouse-y - self.pressed-y;
+                root.clamp-pan();
+            }
+        }
+        clicked => {
+            if !root.dragged && !root.on-image(self.mouse-x, self.mouse-y) {
+                App.viewer-close();
+            }
+        }
+        double-clicked => {
+            if App.viewer-zoom > 1.01 {
+                App.viewer-zoom = 1;
+                App.viewer-pan-x = 0;
+                App.viewer-pan-y = 0;
+            } else {
+                root.zoom-at(2.5, self.mouse-x, self.mouse-y);
+            }
+        }
+        scroll-event(e) => {
+            if e.delta-y > 0 {
+                root.zoom-at(App.viewer-zoom * 1.25, self.mouse-x, self.mouse-y);
+            } else if e.delta-y < 0 {
+                root.zoom-at(App.viewer-zoom / 1.25, self.mouse-x, self.mouse-y);
+            }
+            accept
+        }
+    }
+
+    // Клавиши: ←/→ — листать, +/− — зум, пробел — видео, Esc — закрыть.
+    FocusScope {
+        width: 0;
+        height: 0;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                App.viewer-close();
+                return accept;
+            }
+            if e.text == Key.LeftArrow {
+                App.viewer-step(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                App.viewer-step(1);
+                return accept;
+            }
+            if e.text == "+" || e.text == "=" {
+                root.zoom-at(App.viewer-zoom * 1.25, root.cx, root.cy);
+                return accept;
+            }
+            if e.text == "-" {
+                root.zoom-at(App.viewer-zoom / 1.25, root.cx, root.cy);
+                return accept;
+            }
+            if e.text == " " && App.viewer-video {
+                App.viewer-play();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // Видео: кнопка ▶ и длительность поверх превью.
+    if App.viewer-video: Rectangle {
+        x: root.cx - 36px;
+        y: root.cy - 36px;
+        width: 72px;
+        height: 72px;
+        border-radius: 36px;
+        background: play-ta.has-hover ? #000000c0 : #00000099;
+        Image {
+            x: (parent.width - self.width) / 2 + 3px;
+            width: 30px;
+            colorize: white;
+            source: @image-url("icons/tg/play_filled.svg");
+        }
+        play-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.viewer-play(); }
+        }
+    }
+    if App.viewer-video && App.viewer-duration != "": Rectangle {
+        x: root.cx - self.width / 2;
+        y: root.cy + 48px;
+        width: dur.preferred-width + 16px;
+        height: 22px;
+        border-radius: 11px;
+        background: #00000099;
+        dur := Text {
+            text: App.viewer-duration;
+            color: white;
+            font-size: 12px;
+        }
+    }
+
+    // Листание: стрелки по бокам.
+    if App.viewer-has-prev: Rectangle {
+        x: 0;
+        y: root.top;
+        width: root.side;
+        height: root.area-h;
+        prev-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.viewer-step(-1); }
+        }
+        Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: prev-ta.has-hover ? #ffffff30 : #ffffff14;
+            Image {
+                source: @image-url("icons/chevron-left.svg");
+                width: 24px;
+                colorize: white;
+            }
+        }
+    }
+    if App.viewer-has-next: Rectangle {
+        x: root.width - root.side;
+        y: root.top;
+        width: root.side;
+        height: root.area-h;
+        next-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.viewer-step(1); }
+        }
+        Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: next-ta.has-hover ? #ffffff30 : #ffffff14;
+            Image {
+                source: @image-url("icons/chevron-right.svg");
+                width: 24px;
+                colorize: white;
+            }
+        }
+    }
+
+    // Подпись к снимку.
+    if App.viewer-caption != "": Text {
+        x: root.side;
+        y: root.height - root.bottom + 10px;
+        width: root.area-w;
+        height: root.bottom - 18px;
+        text: App.viewer-caption;
+        color: white;
+        font-size: 14px;
+        wrap: word-wrap;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: TextVerticalAlignment.top;
+    }
+
+    // Верхняя панель (поверх снимка, когда он увеличен).
+    Rectangle {
         y: 0;
-        height: 64px;
-        padding-left: 20px;
-        padding-right: 12px;
-        spacing: 6px;
-        Text {
-            text: App.viewer-title;
-            color: Theme.text;
-            font-size: 15px;
-            font-weight: 600;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
-        }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: @image-url("icons/tg/forward.svg");
-                width: 44px;
-                height: 44px;
-                icon-size: 24px;
-                tint: #ffffffcc;
-                clicked => { App.viewer-forward(); }
+        height: root.top;
+        background: App.viewer-zoom > 1.01 ? #000000b0 : transparent;
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 12px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: App.viewer-title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if App.viewer-counter != "": Text {
+                    text: App.viewer-counter;
+                    color: Theme.text-dim;
+                    font-size: 13px;
+                }
             }
-        }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: @image-url("icons/tg/download.svg");
-                width: 44px;
-                height: 44px;
-                icon-size: 24px;
-                tint: #ffffffcc;
-                clicked => { App.viewer-download(); }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/tg/forward.svg");
+                    width: 44px;
+                    height: 44px;
+                    icon-size: 24px;
+                    tint: #ffffffcc;
+                    clicked => { App.viewer-forward(); }
+                }
             }
-        }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: @image-url("icons/tg/newtab.svg");
-                width: 44px;
-                height: 44px;
-                icon-size: 24px;
-                tint: #ffffffcc;
-                clicked => { App.viewer-external(); }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/tg/download.svg");
+                    width: 44px;
+                    height: 44px;
+                    icon-size: 24px;
+                    tint: #ffffffcc;
+                    clicked => { App.viewer-download(); }
+                }
             }
-        }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: @image-url("icons/tg/close.svg");
-                width: 44px;
-                height: 44px;
-                icon-size: 24px;
-                tint: #ffffffcc;
-                clicked => { App.viewer-open = false; }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/tg/newtab.svg");
+                    width: 44px;
+                    height: 44px;
+                    icon-size: 24px;
+                    tint: #ffffffcc;
+                    clicked => { App.viewer-external(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("icons/tg/close.svg");
+                    width: 44px;
+                    height: 44px;
+                    icon-size: 24px;
+                    tint: #ffffffcc;
+                    clicked => { App.viewer-close(); }
+                }
             }
         }
     }

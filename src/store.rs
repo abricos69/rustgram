@@ -163,6 +163,8 @@ pub struct MsgRow {
     pub thumb: Vec<u8>,
     /// Адрес файла для скачивания без лишнего запроса: DC (4 байта LE) + TL `InputFileLocation`.
     pub media_loc: Vec<u8>,
+    /// Адрес фото в полном размере (просмотрщик); формат — как у `media_loc`.
+    pub full_loc: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,7 +247,7 @@ CREATE INDEX IF NOT EXISTS edits_by_msg ON edits(chat_id, msg_id);
 
 const MSG_COLS: &str = "chat_id, id, sender_id, sender_name, out, date, text, media_kind, media_desc, \
      media_w, media_h, media_size, media_path, reply_to, fwd_from, edit_date, deleted_at, edits, service, grouped_id, \
-     thumb, media_loc";
+     thumb, media_loc, full_loc";
 
 /// Те же колонки с префиксом `m.` (для запросов с JOIN).
 fn msg_cols_m() -> &'static str {
@@ -318,6 +320,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 4 {
+        // v4: адрес фото в полном размере — для просмотрщика (в ленте — ~800 px).
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE messages ADD COLUMN full_loc BLOB;
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -386,6 +397,7 @@ fn msg_from_row(r: &Row<'_>) -> rusqlite::Result<MsgRow> {
         grouped_id: r.get(19)?,
         thumb: r.get::<_, Option<Vec<u8>>>(20)?.unwrap_or_default(),
         media_loc: r.get::<_, Option<Vec<u8>>>(21)?.unwrap_or_default(),
+        full_loc: r.get::<_, Option<Vec<u8>>>(22)?.unwrap_or_default(),
     })
 }
 
@@ -618,7 +630,7 @@ impl Store {
             let sel = format!("SELECT {MSG_COLS}, fts FROM messages WHERE chat_id = ?1 AND id = ?2");
             let ins = format!(
                 "INSERT OR REPLACE INTO messages({MSG_COLS}, fts) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"
             );
             let (Ok(mut sel), Ok(mut ins), Ok(mut ins_edit), Ok(mut fts_add), Ok(mut fts_del)) = (
                 tx.prepare_cached(&sel),
@@ -634,7 +646,7 @@ impl Store {
 
             for m in msgs {
                 let old = sel
-                    .query_row(params![m.chat_id, m.id], |r| Ok((msg_from_row(r)?, r.get::<_, i64>(22)?)))
+                    .query_row(params![m.chat_id, m.id], |r| Ok((msg_from_row(r)?, r.get::<_, i64>(23)?)))
                     .optional()
                     .ok()
                     .flatten();
@@ -659,6 +671,9 @@ impl Store {
                     }
                     if row.media_loc.is_empty() {
                         row.media_loc = old.media_loc.clone();
+                    }
+                    if row.full_loc.is_empty() {
+                        row.full_loc = old.full_loc.clone();
                     }
                     let changed = old.text != row.text || old.media_desc != row.media_desc;
                     if changed && !old.service && save_edits {
@@ -703,6 +718,7 @@ impl Store {
                     row.grouped_id,
                     (!row.thumb.is_empty()).then_some(&row.thumb),
                     (!row.media_loc.is_empty()).then_some(&row.media_loc),
+                    (!row.full_loc.is_empty()).then_some(&row.full_loc),
                     fts
                 ]);
                 out.push(UpsertOutcome {
@@ -890,6 +906,13 @@ impl Store {
         );
     }
 
+    pub fn set_full_loc(&self, chat_id: i64, id: i32, loc: &[u8]) {
+        let _ = self.db().execute(
+            "UPDATE messages SET full_loc = ?3 WHERE chat_id = ?1 AND id = ?2",
+            params![chat_id, id, loc],
+        );
+    }
+
     /// Все сохранённые версии сообщения, от старых к новым.
     pub fn edits(&self, chat_id: i64, id: i32) -> Vec<EditRow> {
         let db = self.rd();
@@ -1047,7 +1070,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(ids(&s.search(None, "стар", 10)), vec![2, 1]);
         let v: i32 = s.db().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         // Повторное открытие не мигрирует второй раз.
         drop(s);
         let s = Store::open(&path).unwrap();

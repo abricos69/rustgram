@@ -43,7 +43,10 @@ and adds the privacy features power users actually want.
   so pause and speed-up can never drift out of sync.
 - 🖼 **Albums** look the way Telegram draws them — the same mosaic layout algorithm, one row in the feed,
   and every photo is decoded only at the size of its cell.
-- 👤 Contact profile panel, built-in photo viewer, Telegram folders and archive,
+- 🔍 **Media viewer** — page through every photo and video of a chat with ←/→; the full-size photo is decoded
+  at the size of your window and its neighbours in advance, so paging is instant; wheel zoom with
+  full resolution on demand, drag to pan.
+- 👤 Contact profile panel, Telegram folders and archive,
   server-side and local search (including deleted messages), reply / edit / delete / forward / copy,
   file and photo sending, downloads, Windows notifications, tray icon, drafts,
   online and typing indicators.

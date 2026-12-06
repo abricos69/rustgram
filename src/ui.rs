@@ -330,6 +330,29 @@ impl FeedModel {
 pub const STICKER: f32 = 180.0;
 /// Диаметр кружка в ленте (логические пиксели).
 pub const ROUND: f32 = 240.0;
+/// Просмотрщик: поля вокруг снимка (стрелки по бокам, панель сверху, подпись снизу) —
+/// те же, что в `PhotoViewer` (panels.slint).
+const VIEWER_SIDE: f32 = 68.0;
+const VIEWER_TOP: f32 = 64.0;
+const VIEWER_BOTTOM: f32 = 24.0;
+const VIEWER_BOTTOM_CAPTION: f32 = 72.0;
+
+/// Просмотрщик медиа открытого чата: фото и видео, листание ←/→, зум.
+#[derive(Default)]
+struct Viewer {
+    chat: i64,
+    id: i32,
+    /// Соседи текущего (предыдущий, следующий) — их снимки декодируются заранее.
+    near: (Option<i32>, Option<i32>),
+    /// Декодированные снимки (текущий и соседи): картинка и запрошенный размер, px.
+    cache: HashMap<i32, (Image, u32)>,
+    /// Запрошенные декодирования: (сообщение, размер).
+    pending: HashSet<(i32, u32)>,
+    /// Для замера: сколько снимков показано и сколько из них сразу чётко.
+    shows: u32,
+    sharp: u32,
+}
+
 /// Альбом: ширина (как у фото в ленте), минимальная ширина ячейки, промежуток.
 const ALBUM_W: f32 = 360.0;
 const ALBUM_MIN: f32 = 100.0;
@@ -562,7 +585,8 @@ struct Ui {
     pick_pos: HashMap<usize, (bool, usize, usize)>,
     picker_requested: bool,
     /// Сообщение, открытое в просмотрщике фото.
-    viewer_msg: Option<i32>,
+    /// Открытый просмотрщик медиа.
+    viewer: Option<Viewer>,
     /// Эмодзи-картинки в стиле Telegram.
     emoji: EmojiLoader,
     emoji_imgs: HashMap<(String, u32), Image>,
@@ -773,7 +797,7 @@ pub fn setup(
         gif_cells: Vec::new(),
         pick_pos: HashMap::new(),
         picker_requested: false,
-        viewer_msg: None,
+        viewer: None,
         emoji: EmojiLoader::new(Arc::new(|e, size, buf| {
             let _ = slint::invoke_from_event_loop(move || {
                 with_ui(|u| u.on_emoji(e, size, buf));
@@ -992,8 +1016,31 @@ fn run_bench() {
                 })
                 .unwrap_or_default();
                 log::info!(target: "rustgram::perf", "{line}");
+                // Просмотрщик: первый снимок альбома, дальше листаем вправо.
+                with_ui(|u| u.open_viewer(11));
             }
-            61..=226 => {}
+            // Листание раз в 0,45 с: соседний снимок должен быть уже готов.
+            229..=256 if n % 3 == 1 => {
+                with_ui(|u| u.viewer_step(1));
+            }
+            258 => {
+                let line = with_ui(|u| {
+                    let v = u.viewer.as_ref()?;
+                    let bytes: usize = v.cache.values().map(|(img, _)| (img.size().width * img.size().height * 4) as usize).sum();
+                    Some(format!(
+                        "viewer: {} steps, {} shown sharp at once (pre-decoded), cache {} images = {:.1} MB",
+                        v.shows.saturating_sub(1),
+                        v.sharp,
+                        v.cache.len(),
+                        bytes as f64 / 1048576.0
+                    ))
+                })
+                .flatten()
+                .unwrap_or_default();
+                log::info!(target: "rustgram::perf", "{line}");
+                with_ui(|u| u.viewer_close());
+            }
+            61..=258 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1138,7 +1185,12 @@ fn register_callbacks(app: &App<'_>) {
     cb!(on_voice_toggle, |u, id| u.voice_toggle(id));
     cb!(on_voice_seek, |u, id, frac| u.voice_seek(id, frac));
     cb!(on_voice_speed_next, |u| u.voice_speed_next());
-    cb!(on_window_resized, |u| u.schedule_background());
+    cb!(on_window_resized, |u| {
+        u.schedule_background();
+        // Окно стало больше — снимку в просмотрщике нужна чёткость под новый размер.
+        let zoom = u.app().get_viewer_zoom();
+        u.viewer_zoomed(zoom);
+    });
     // Кадр анимации: вызывается Slint во время отрисовки, состояние Ui не трогает.
     app.on_anim_frame(|id, frame| {
         let t = crate::perf::enabled().then(Instant::now);
@@ -1190,22 +1242,21 @@ fn register_callbacks(app: &App<'_>) {
         }
     });
     cb!(on_viewer_download, |u| {
-        if let Some(id) = u.viewer_msg {
+        if let Some(id) = u.viewer.as_ref().map(|v| v.id) {
             u.download(id, false)
         }
     });
     cb!(on_viewer_forward, |u| {
-        if let Some(id) = u.viewer_msg {
-            u.app().set_viewer_open(false);
+        if let Some(id) = u.viewer.as_ref().map(|v| v.id) {
+            u.viewer_close();
             u.start_forward(id)
         }
     });
-    cb!(on_viewer_external, |u| {
-        if let (Some(chat), Some(id)) = (u.open, u.viewer_msg) {
-            let p = config::media_dir().join(format!("{chat}_{id}.jpg"));
-            open_path(&p.to_string_lossy())
-        }
-    });
+    cb!(on_viewer_external, |u| u.viewer_external());
+    cb!(on_viewer_step, |u, d| u.viewer_step(d));
+    cb!(on_viewer_zoomed, |u, z| u.viewer_zoomed(z));
+    cb!(on_viewer_close, |u| u.viewer_close());
+    cb!(on_viewer_play, |u| u.viewer_play());
     cb!(on_window_minimized, |u, m| {
         u.minimized = m;
         u.tg.send(Cmd::SetActive(u.visible && !m));
@@ -1257,6 +1308,17 @@ impl Ui {
             "videos" => self.demo_open(demo::VIDEOS),
             "rounds" => self.demo_open(demo::ROUNDS),
             "albums" => self.demo_open(demo::ALBUMS),
+            // Просмотрщик: снимок альбома (листание, подпись) и он же с зумом.
+            "viewer" => {
+                self.demo_open(demo::ALBUMS);
+                self.open_viewer(11);
+            }
+            "viewer-zoom" => {
+                self.demo_open(demo::ALBUMS);
+                self.open_viewer(14);
+                self.app().set_viewer_zoom(2.5);
+                self.viewer_zoomed(2.5);
+            }
             // Начало чата с альбомами: альбомы из 2 и 3 снимков.
             "albums-top" => {
                 self.demo_open(demo::ALBUMS);
@@ -1443,6 +1505,7 @@ impl Ui {
                 self.on_voice_state(chat, id, pos_ms, dur_ms, playing, ended)
             }
             Event::RoundFrame { chat, id, buf } => self.on_round_frame(chat, id, buf),
+            Event::ViewerImage { chat, id, buf, max } => self.on_viewer_image(chat, id, buf, max),
             Event::VoiceFile { chat, id, path } => {
                 if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
                     self.refresh_row(id);
@@ -3009,11 +3072,9 @@ impl Ui {
         if m.media_kind == MediaKind::Round {
             return self.voice_toggle(id);
         }
-        // Фото открываем во встроенном просмотрщике.
-        let cached_photo = config::media_dir().join(format!("{chat}_{id}.jpg"));
-        if m.media_kind == MediaKind::Photo && cached_photo.exists() {
-            self.open_viewer(&m, cached_photo);
-            return;
+        // Фото и видео — во встроенном просмотрщике (листание, зум).
+        if matches!(m.media_kind, MediaKind::Photo | MediaKind::Video) {
+            return self.open_viewer(id);
         }
         if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
             open_path(&m.media_path);
@@ -3033,29 +3094,187 @@ impl Ui {
         self.download(id, true);
     }
 
-    fn open_viewer(&mut self, m: &MsgRow, path: std::path::PathBuf) {
+    // ───────────── просмотрщик ─────────────
+
+    /// Фото и видео открытого чата по порядку — что листает просмотрщик.
+    fn viewer_items(&self) -> Vec<i32> {
+        self.msgs
+            .iter()
+            .filter(|m| self.visible(m) && matches!(m.media_kind, MediaKind::Photo | MediaKind::Video))
+            .map(|m| m.id)
+            .collect()
+    }
+
+    fn open_viewer(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        self.viewer = Some(Viewer { chat, id, ..Default::default() });
+        self.app().set_viewer_open(true);
+        self.viewer_show(id);
+    }
+
+    fn viewer_close(&mut self) {
+        // Декодированные снимки освобождаются вместе с состоянием.
+        self.viewer = None;
         let app = self.app();
-        app.set_viewer_loaded(false);
+        app.set_viewer_open(false);
+        app.set_viewer_image(Image::default());
+    }
+
+    fn viewer_step(&mut self, d: i32) {
+        let Some(cur) = self.viewer.as_ref().map(|v| v.id) else { return };
+        let items = self.viewer_items();
+        let Some(i) = items.iter().position(|&x| x == cur) else { return };
+        if let Some(&next) = items.get((i as i64 + d as i64).max(-1) as usize) {
+            let _span = crate::perf::Span::new("viewer.step", next as usize);
+            self.viewer_show(next);
+        }
+    }
+
+    /// Показать `id`: из кэша просмотрщика — сразу чётко; иначе картинку ленты
+    /// (растянутую), пока не придёт чёткая. Соседние снимки декодируются заранее.
+    fn viewer_show(&mut self, id: i32) {
+        let Some(m) = self.find(id).cloned() else { return };
+        let items = self.viewer_items();
+        let i = items.iter().position(|&x| x == id).unwrap_or(0);
+        let near = (i.checked_sub(1).map(|j| items[j]), items.get(i + 1).copied());
+        let Some(v) = self.viewer.as_mut() else { return };
+        v.id = id;
+        v.near = near;
+        let keep = |k: i32| k == id || Some(k) == near.0 || Some(k) == near.1;
+        v.cache.retain(|k, _| keep(*k));
+        v.pending.retain(|(k, _)| keep(*k));
+        let sharp = v.cache.get(&id).map(|(img, _)| img.clone());
+        v.shows += 1;
+        v.sharp += sharp.is_some() as u32;
+        let image = sharp.or_else(|| self.images.get(&(m.chat_id, id))).or_else(|| self.thumb_image(&m));
+        let app = self.app();
         app.set_viewer_title(ss(format!(
             "{} · {}",
             if m.out { "Вы".to_string() } else { m.sender_name.clone() },
             fmt_full(m.date)
         )));
-        app.set_viewer_open(true);
-        self.viewer_msg = Some(m.id);
-        // Декодируем в фоне, чтобы окно не подвисало на больших фото.
-        let weak = self.window.as_weak();
-        std::thread::spawn(move || {
-            if let Some(buf) = tg::decode_image(&path, 2048, false) {
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak.upgrade() {
-                        let app = w.global::<App>();
-                        app.set_viewer_image(Image::from_rgba8(buf));
-                        app.set_viewer_loaded(true);
-                    }
-                });
-            }
-        });
+        app.set_viewer_counter(ss(if items.len() > 1 { format!("{} из {}", i + 1, items.len()) } else { String::new() }));
+        app.set_viewer_caption(ss(&m.text));
+        app.set_viewer_w(m.media_w.max(1));
+        app.set_viewer_h(m.media_h.max(1));
+        app.set_viewer_has_prev(near.0.is_some());
+        app.set_viewer_has_next(near.1.is_some());
+        app.set_viewer_video(m.media_kind == MediaKind::Video);
+        app.set_viewer_duration(ss(video_dur(&m)));
+        app.set_viewer_zoom(1.0);
+        app.set_viewer_pan_x(0.0);
+        app.set_viewer_pan_y(0.0);
+        app.set_viewer_loaded(image.is_some());
+        app.set_viewer_image(image.unwrap_or_default());
+        for k in [Some(id), near.1, near.0].into_iter().flatten() {
+            self.viewer_request(k, 1.0);
+        }
+    }
+
+    /// Сколько пикселей по длинной стороне нужно снимку при зуме `zoom`
+    /// (1 — вписан в окно): не больше исходного размера.
+    fn viewer_need(&self, m: &MsgRow, zoom: f32) -> u32 {
+        let w = self.window.window();
+        let (scale, size) = (w.scale_factor(), w.size());
+        // Окно ещё не показано (размер не известен) — считаем по обычному окну.
+        let (win_w, win_h) = if size.width < 200 || size.height < 200 {
+            (1280.0, 800.0)
+        } else {
+            (size.width as f32 / scale, size.height as f32 / scale)
+        };
+        let caption = if m.text.is_empty() { VIEWER_BOTTOM } else { VIEWER_BOTTOM_CAPTION };
+        let area_w = (win_w - 2.0 * VIEWER_SIDE).max(100.0);
+        let area_h = (win_h - VIEWER_TOP - caption).max(100.0);
+        let (iw, ih) = (m.media_w.max(1) as f32, m.media_h.max(1) as f32);
+        // Как в Slint: пиксель снимка — логический пиксель, больше 1:1 не растягиваем.
+        let fit = (area_w / iw).min(area_h / ih).min(1.0);
+        let need = iw.max(ih) * fit * zoom * scale;
+        (need.ceil() as u32).min(iw.max(ih) as u32).clamp(64, 4096)
+    }
+
+    /// Запросить снимок в нужном размере, если такого (или чётче) ещё нет.
+    fn viewer_request(&mut self, id: i32, zoom: f32) {
+        let Some(m) = self.find(id).cloned() else { return };
+        // У видео пока — превью из ленты.
+        if m.media_kind != MediaKind::Photo {
+            return;
+        }
+        let need = self.viewer_need(&m, zoom);
+        let demo = self.demo;
+        let Some(v) = self.viewer.as_mut() else { return };
+        if v.cache.get(&id).is_some_and(|(_, px)| *px as f32 >= need as f32 * 0.9)
+            || v.pending.iter().any(|&(k, px)| k == id && px as f32 >= need as f32 * 0.9)
+        {
+            return;
+        }
+        v.pending.insert((id, need));
+        let chat = v.chat;
+        if demo {
+            // В демо нет сети: «полный размер» — сам файл ленты.
+            let sink = self.sink.clone();
+            std::thread::spawn(move || {
+                let _span = crate::perf::Span::new("viewer.decode", need as usize);
+                let path = tg::media_cache_path(chat, id, MediaKind::Photo);
+                if let Some(buf) = tg::decode_image(&path, need, false) {
+                    sink.send(Event::ViewerImage { chat, id, buf, max: need });
+                }
+            });
+        } else {
+            self.tg.send(Cmd::LoadFull { chat, id, max: need });
+        }
+    }
+
+    fn on_viewer_image(&mut self, chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel>, max: u32) {
+        let Some(v) = self.viewer.as_mut().filter(|v| v.chat == chat) else { return };
+        v.pending.remove(&(id, max));
+        // Пока декодировали, могли пролистать дальше — чужие не держим.
+        if id != v.id && Some(id) != v.near.0 && Some(id) != v.near.1 {
+            return;
+        }
+        if v.cache.get(&id).is_some_and(|(_, px)| *px >= max) {
+            return;
+        }
+        let img = Image::from_rgba8(buf);
+        v.cache.insert(id, (img.clone(), max));
+        if v.id == id {
+            let app = self.app();
+            app.set_viewer_image(img);
+            app.set_viewer_loaded(true);
+        }
+    }
+
+    /// Зум изменился: чёткость — под новый размер (полное разрешение — только при зуме).
+    fn viewer_zoomed(&mut self, zoom: f32) {
+        if let Some(id) = self.viewer.as_ref().map(|v| v.id) {
+            self.viewer_request(id, zoom);
+        }
+    }
+
+    /// Видео из просмотрщика: пока — в системном плеере.
+    fn viewer_play(&mut self) {
+        let Some(id) = self.viewer.as_ref().map(|v| v.id) else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        if !m.media_path.is_empty() && Path::new(&m.media_path).exists() {
+            open_path(&m.media_path);
+        } else {
+            self.download(id, true);
+        }
+    }
+
+    /// Открыть текущий снимок во внешней программе: полный размер, если скачан.
+    fn viewer_external(&mut self) {
+        let Some((chat, id)) = self.viewer.as_ref().map(|v| (v.chat, v.id)) else { return };
+        let Some(m) = self.find(id).cloned() else { return };
+        if m.media_kind == MediaKind::Video {
+            return self.viewer_play();
+        }
+        let full = tg::full_photo_path(chat, id);
+        let path = if full.exists() { full } else { tg::media_cache_path(chat, id, MediaKind::Photo) };
+        if path.exists() {
+            open_path(&path.to_string_lossy());
+        } else {
+            self.download(id, true);
+        }
     }
 
     // ───────────── правые панели ─────────────

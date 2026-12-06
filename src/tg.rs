@@ -60,6 +60,9 @@ pub enum Cmd {
     /// Картинка сообщения для ленты; `max` — длинная сторона после декодирования
     /// (0 — обычная, 640 px; у ячеек альбома — по размеру ячейки).
     LoadImage { chat: i64, id: i32, max: u32 },
+    /// Фото для просмотрщика: полный размер, декодированный до `max` px по
+    /// длинной стороне (0 — исходный, до 4096).
+    LoadFull { chat: i64, id: i32, max: u32 },
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
@@ -133,6 +136,8 @@ pub enum Event {
     Anim { chat: i64, id: i32, frames: Arc<crate::anim::Frames> },
     /// Состояние плеера голосовых (шлёт поток `audio`).
     Voice { chat: i64, id: i32, pos_ms: u32, dur_ms: u32, playing: bool, ended: bool },
+    /// Фото для просмотрщика декодировано (`max` — запрошенный размер).
+    ViewerImage { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel>, max: u32 },
     /// Кадр играющего кружка (шлёт поток `round`): уже круглый, с кольцом прогресса.
     RoundFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgba8Pixel> },
     /// Файл голосового скачан (`None` — не удалось).
@@ -887,6 +892,7 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::LoadAvatar { chat, photo_id } => load_avatar(&ctx, chat, photo_id).await,
         Cmd::SetStickerSize(px) => ctx.sh.sticker_px.store(px, Ordering::Relaxed),
         Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
+        Cmd::LoadFull { chat, id, max } => load_full(&ctx, chat, id, max).await,
         Cmd::MarkListened { chat, id } => mark_listened(&ctx, chat, id).await,
         Cmd::LoadImage { chat, id, max } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
@@ -1401,6 +1407,11 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
     } else {
         Default::default()
     };
+    // У фото — ещё адрес полного размера для просмотрщика.
+    let full_loc = match m.media() {
+        Some(Media::Photo(p)) => full_photo_loc(&p),
+        _ => Vec::new(),
+    };
     MsgRow {
         chat_id,
         id: m.id(),
@@ -1430,6 +1441,7 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         grouped_id,
         thumb,
         media_loc,
+        full_loc,
     }
 }
 
@@ -2294,6 +2306,25 @@ fn media_thumb_loc(media: &Media) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
+/// Адрес самого большого размера фото (для просмотрщика).
+fn full_photo_loc(p: &grammers_client::media::Photo) -> Vec<u8> {
+    let thumbs = p.thumbs();
+    let best = thumbs.iter().filter(|t| t.to_raw_input_location().is_some()).max_by_key(|t| t.size());
+    pack_loc(p.dc_id(), best.and_then(|t| t.to_raw_input_location()))
+}
+
+/// Временный файл загрузки: своё имя у каждой — один файл могут качать
+/// одновременно (превью кружка и «играть», фото под экран и под зум).
+fn part_path(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    path.with_extension(format!("{}.part", NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Фото в полном размере для просмотрщика (в ленте — ~800 px).
+pub fn full_photo_path(chat: i64, id: i32) -> PathBuf {
+    config::media_dir().join(format!("{chat}_{id}_full.jpg"))
+}
+
 /// DC (4 байта LE) + TL-сериализованный `InputFileLocation`.
 fn pack_loc(dc: Option<i32>, loc: Option<tl::enums::InputFileLocation>) -> Vec<u8> {
     use tl::Serializable;
@@ -2356,10 +2387,7 @@ async fn fetch_to_cache(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
         return Some(cache);
     }
     let _span = crate::perf::Span::new("media.fetch", row.media_size as usize);
-    // Своё временное имя у каждой загрузки: превью кружка и «играть» могут
-    // качать один файл одновременно.
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let tmp = cache.with_extension(format!("{}.part", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = part_path(&cache);
     let finish = |tmp: &Path| {
         // Файл уже положила другая загрузка (его могут уже читать) — эта лишняя.
         if std::fs::rename(tmp, &cache).is_err() {
@@ -2435,6 +2463,71 @@ async fn load_image(ctx: &Ctx, chat: i64, id: i32, max: u32) {
     if let Ok(Some(buf)) = tokio::task::spawn_blocking(move || decode_image(&path, max, false)).await {
         ctx.sink.send(Event::Image { chat, id, buf });
     }
+}
+
+/// Фото для просмотрщика: файл полного размера (качается один раз), декодируется
+/// до `max` px по длинной стороне в фоне.
+async fn load_full(ctx: &Ctx, chat: i64, id: i32, max: u32) {
+    let Some(row) = ctx.store.get_message(chat, id) else { return };
+    let path = match fetch_full(ctx, &row).await {
+        Some(p) => p,
+        // Полный размер недоступен — хотя бы файл ленты.
+        None => match fetch_to_cache(ctx, &row).await {
+            Some(p) => p,
+            None => return,
+        },
+    };
+    let limit = if max == 0 { 4096 } else { max };
+    let decoded = tokio::task::spawn_blocking(move || {
+        let _span = crate::perf::Span::new("viewer.decode", limit as usize);
+        decode_image(&path, limit, false)
+    })
+    .await;
+    if let Ok(Some(buf)) = decoded {
+        ctx.sink.send(Event::ViewerImage { chat, id, buf, max });
+    }
+}
+
+/// Скачать фото в полном размере. Адрес — сохранённый при разборе сообщения;
+/// у старых сообщений его нет, а ссылка на файл со временем устаревает — тогда
+/// берётся свежая копия сообщения. Маленькое фото (полный размер = размер
+/// ленты) — это и есть файл ленты.
+async fn fetch_full(ctx: &Ctx, row: &MsgRow) -> Option<PathBuf> {
+    let (chat, id) = (row.chat_id, row.id);
+    let path = full_photo_path(chat, id);
+    if path.exists() {
+        return Some(path);
+    }
+    if row.media_kind != MediaKind::Photo {
+        return None;
+    }
+    let mut loc = row.full_loc.clone();
+    for attempt in 0..2 {
+        if loc.is_empty() || attempt == 1 {
+            let Ok(Media::Photo(p)) = get_media(ctx, chat, id).await else { return None };
+            loc = full_photo_loc(&p);
+            ctx.store.set_full_loc(chat, id, &loc);
+        }
+        if loc == row.media_loc {
+            return None;
+        }
+        let f = StoredFile::unpack(&loc)?;
+        let _span = crate::perf::Span::new("viewer.fetch", 0);
+        let tmp = part_path(&path);
+        match ctx.client.download_media(&f, &tmp).await {
+            Ok(()) => {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return path.exists().then_some(path);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                log::info!("full photo {chat}/{id}: {e}");
+            }
+        }
+    }
+    None
 }
 
 async fn load_voice(ctx: &Ctx, chat: i64, id: i32) {

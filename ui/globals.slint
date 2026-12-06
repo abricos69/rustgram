@@ -288,6 +288,19 @@ export global App {
     in property <image> viewer-image;
     in property <bool> viewer-loaded;
     in property <string> viewer-title;
+    // «3 из 12», подпись, исходный размер снимка (px), соседи, видео.
+    in property <string> viewer-counter;
+    in property <string> viewer-caption;
+    in property <int> viewer-w: 1;
+    in property <int> viewer-h: 1;
+    in property <bool> viewer-has-prev;
+    in property <bool> viewer-has-next;
+    in property <bool> viewer-video;
+    in property <string> viewer-duration;
+    // Зум (1 — вписан в окно) и сдвиг центра снимка; меняет сам просмотрщик.
+    in-out property <float> viewer-zoom: 1;
+    in-out property <length> viewer-pan-x;
+    in-out property <length> viewer-pan-y;
 
     // ── вход
     callback submit-api(string, string);
@@ -366,6 +379,10 @@ export global App {
     callback open-profile();
     callback toggle-mute();
     callback viewer-download();
+    callback viewer-step(int);
+    callback viewer-zoomed(float);
+    callback viewer-close();
+    callback viewer-play();
     callback viewer-forward();
     callback viewer-external();
 
