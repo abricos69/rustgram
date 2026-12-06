@@ -222,7 +222,7 @@ exists, ThorVG goes away.
 ## Order of work
 
 1. Stage 0 is done; next is the animation engine.
-2. ~~Animation engine → TGS → voice → GIF and video previews → WebM stickers → round videos → albums~~ ✅ → media viewer.
+2. ~~Animation engine → TGS → voice → GIF and video previews → WebM stickers → round videos → albums → media viewer~~ ✅ — Stage 1 is done (optional items left: animated emoji, the loop setting, voice recording).
 3. Stage 2: formatting first (spoilers, quotes and custom emoji depend on it), then reactions.
 4. Stages 3–6 in any order.
 
