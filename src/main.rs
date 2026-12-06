@@ -14,6 +14,7 @@ mod cache;
 mod config;
 mod demo;
 mod emoji;
+mod format;
 mod loader;
 mod perf;
 mod player;

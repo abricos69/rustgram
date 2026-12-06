@@ -65,6 +65,8 @@ pub enum Cmd {
     LoadFull { chat: i64, id: i32, max: u32 },
     /// Видео для просмотрщика: скачать файл в кэш медиа (с ходом скачивания).
     LoadVideo { chat: i64, id: i32 },
+    /// Упоминание @name в тексте: найти, чей это чат.
+    ResolveUsername(String),
     /// Скачать аватарку, которой нет в кэше.
     LoadAvatar { chat: i64, photo_id: i64 },
     /// Размер стикеров в физических пикселях (зависит от масштаба экрана).
@@ -144,6 +146,8 @@ pub enum Event {
     ViewerFrame { chat: i64, id: i32, buf: SharedPixelBuffer<Rgb8Pixel>, pos_ms: u32, dur_ms: u32 },
     /// Ход скачивания видео, байты.
     MediaProgress { chat: i64, id: i32, done: u64, total: u64 },
+    /// Чат по упоминанию в тексте найден (откроется, если он есть в списке).
+    OpenPeer { chat: i64, name: String },
     /// Видео скачано (`None` — не удалось).
     VideoFile { chat: i64, id: i32, path: Option<PathBuf> },
     /// Кадр играющего кружка (шлёт поток `player`): уже круглый, с кольцом прогресса.
@@ -902,6 +906,11 @@ async fn run_cmd(ctx: Ctx, cmd: Cmd) {
         Cmd::LoadVoice { chat, id } => load_voice(&ctx, chat, id).await,
         Cmd::LoadFull { chat, id, max } => load_full(&ctx, chat, id, max).await,
         Cmd::LoadVideo { chat, id } => load_video(&ctx, chat, id).await,
+        Cmd::ResolveUsername(name) => match ctx.client.resolve_username(&name).await {
+            Ok(Some(peer)) => ctx.sink.send(Event::OpenPeer { chat: peer.id().bot_api_dialog_id_unchecked(), name }),
+            Ok(None) => ctx.sink.send(Event::Error(format!("@{name} не найден"))),
+            Err(e) => ctx.sink.error("Поиск по имени", e),
+        },
         Cmd::MarkListened { chat, id } => mark_listened(&ctx, chat, id).await,
         Cmd::LoadImage { chat, id, max } => {
             if let Ok(mut q) = ctx.sh.image_queue.lock() {
@@ -1416,6 +1425,11 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
     } else {
         Default::default()
     };
+    // Форматирование текста (служебные сообщения — свой текст, без него).
+    let entities = match &m.raw {
+        tl::enums::Message::Message(r) if !service => crate::format::pack(r.entities.as_deref().unwrap_or_default()),
+        _ => Vec::new(),
+    };
     // У фото — ещё адрес полного размера для просмотрщика.
     let full_loc = match m.media() {
         Some(Media::Photo(p)) => full_photo_loc(&p),
@@ -1451,6 +1465,7 @@ fn msg_to_row(ctx: &Ctx, m: &Message, chat_id: i64) -> MsgRow {
         thumb,
         media_loc,
         full_loc,
+        entities,
     }
 }
 

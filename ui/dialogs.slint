@@ -235,6 +235,7 @@ export component SearchPanel inherits Rectangle {
             padding: 8px;
             spacing: 6px;
             q := Field {
+                text <=> App.search-query;
                 placeholder: App.search-all ? "Поиск во всех чатах" : "Поиск в чате";
                 accepted(t) => { App.search(t); }
                 init => { self.focus-input(); }

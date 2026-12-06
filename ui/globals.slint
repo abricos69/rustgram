@@ -60,6 +60,26 @@ export struct Seg {
     emoji: bool,
     img: image,
     loaded: bool,
+    // Слово со стилем (строка с эмодзи-картинками): жирный, ссылка и т. п.
+    styled: bool,
+    st: styled-text,
+}
+
+// Кусок блока текста: подряд идущие абзацы без эмодзи-картинок — один StyledText,
+// строка с эмодзи-картинками — сегменты по словам.
+export struct TextPiece {
+    emoji: bool,
+    text: styled-text,
+    segs: [Seg],
+    // Оценка ширины строки с эмодзи без переносов.
+    w: length,
+}
+
+// Блок текста сообщения: 0 — текст, 1 — цитата, 2 — блок кода.
+export struct TextBlock {
+    kind: int,
+    lang: string,
+    pieces: [TextPiece],
 }
 
 export struct RichLine {
@@ -135,6 +155,10 @@ export struct MessageItem {
     jumbo: bool,
     // Голосовое: высоты столбиков волны (0..1).
     wave: [float],
+    // Текст с форматированием или эмодзи-картинками — блоками; закрытые спойлеры.
+    formatted: bool,
+    blocks: [TextBlock],
+    spoiler: bool,
     // Альбом: несколько фото и видео одной строкой (мозаика по алгоритму Telegram).
     is-album: bool,
     album: [AlbumCell],
@@ -390,6 +414,11 @@ export global App {
     callback viewer-close();
     callback viewer-play();
     callback viewer-seek(float);
+    // Ссылка в тексте сообщения (адрес, @упоминание, #хэштег, /команда).
+    callback text-link(string);
+    callback reveal-spoiler(int);
+    // Строка поиска по чату (хэштег из текста подставляется сюда).
+    in-out property <string> search-query;
     callback viewer-forward();
     callback viewer-external();
 

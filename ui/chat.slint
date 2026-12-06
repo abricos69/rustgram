@@ -2,7 +2,7 @@
 // Шапка и поле ввода — плавающие «капсулы» поверх фона с точками.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, App, MessageItem, AlbumCell, Seg } from "globals.slint";
+import { Theme, App, MessageItem, AlbumCell, Seg, TextBlock, TextPiece } from "globals.slint";
 import { IconButton, Avatar } from "widgets.slint";
 
 component MediaRow inherits Rectangle {
@@ -391,8 +391,10 @@ component VoiceRow inherits Rectangle {
 }
 
 /// Слово или эмодзи-картинка внутри текста сообщения.
+/// Слово строки с эмодзи: картинка, простой текст или текст со стилем.
 component SegView inherits HorizontalLayout {
     in property <Seg> seg;
+    in property <color> link;
     if root.seg.emoji && root.seg.loaded: VerticalLayout {
         alignment: center;
         Image {
@@ -401,39 +403,125 @@ component SegView inherits HorizontalLayout {
             height: 20px;
         }
     }
-    if !(root.seg.emoji && root.seg.loaded): Text {
+    if !(root.seg.emoji && root.seg.loaded) && !root.seg.styled: Text {
         text: root.seg.text;
         color: Theme.text;
         font-size: 15px;
     }
+    if root.seg.styled: StyledText {
+        text: root.seg.st;
+        default-color: Theme.text;
+        default-font-size: 15px;
+        link-color: root.link;
+        link-clicked(url) => { App.text-link(url); }
+    }
 }
 
-/// Текст сообщения: обычный или с эмодзи-картинками как в Telegram.
+/// Кусок блока: абзацы одним StyledText или строка с эмодзи-картинками.
+component PieceView inherits VerticalLayout {
+    in property <TextPiece> p;
+    in property <bool> wrap: true;
+    in property <color> link;
+    if !root.p.emoji: StyledText {
+        text: root.p.text;
+        default-color: Theme.text;
+        default-font-size: 15px;
+        link-color: root.link;
+        link-clicked(url) => { App.text-link(url); }
+    }
+    // Строка с эмодзи: в одну строку (короткое сообщение) или с переносами по словам.
+    if root.p.emoji && !root.wrap: HorizontalLayout {
+        alignment: start;
+        for s in root.p.segs: SegView {
+            seg: s;
+            link: root.link;
+        }
+    }
+    if root.p.emoji && root.wrap: FlexboxLayout {
+        preferred-width: root.p.w;
+        spacing-vertical: 2px;
+        cross-axis-alignment: center;
+        for s in root.p.segs: SegView {
+            seg: s;
+            link: root.link;
+        }
+    }
+}
+
+/// Блок текста: обычный, цитата (полоса слева и подложка) или код (моноширинный).
+component BlockView inherits VerticalLayout {
+    in property <TextBlock> b;
+    in property <bool> out;
+    in property <bool> wrap: true;
+    property <color> link: root.out ? #ffffff : #8fb8ff;
+    if root.b.kind == 0: VerticalLayout {
+        for p in root.b.pieces: PieceView {
+            p: p;
+            wrap: root.wrap;
+            link: root.link;
+        }
+    }
+    if root.b.kind == 1: Rectangle {
+        border-radius: 6px;
+        background: root.out ? #ffffff1f : Theme.accent-strong.with-alpha(0.16);
+        HorizontalLayout {
+            spacing: 8px;
+            padding-right: 8px;
+            Rectangle {
+                width: 3px;
+                border-top-left-radius: 6px;
+                border-bottom-left-radius: 6px;
+                background: root.out ? #ffffff : Theme.accent;
+            }
+            VerticalLayout {
+                padding-top: 4px;
+                padding-bottom: 4px;
+                for p in root.b.pieces: PieceView {
+                    p: p;
+                    wrap: root.wrap;
+                    link: root.link;
+                }
+            }
+        }
+    }
+    if root.b.kind == 2: Rectangle {
+        border-radius: 6px;
+        background: #00000040;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            if root.b.lang != "": Text {
+                text: root.b.lang;
+                color: root.out ? #ffffffc0 : Theme.accent;
+                font-size: 11.5px;
+                font-weight: 600;
+            }
+            for p in root.b.pieces: StyledText {
+                text: p.text;
+                default-color: Theme.text;
+                default-font-size: 13.5px;
+                default-font-family: "Consolas";
+            }
+        }
+    }
+}
+
+/// Текст сообщения: обычный или блоками (форматирование, цитаты, код, эмодзи-картинки).
 component RichText inherits VerticalLayout {
     in property <MessageItem> m;
     in property <bool> wrap: true;
-    if !root.m.rich: Text {
+    spacing: 6px;
+    if !root.m.formatted: Text {
         text: root.m.text;
         color: Theme.text;
         font-size: 15px;
         wrap: root.wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
         vertical-alignment: center;
     }
-    // Короткое сообщение — в одну строку.
-    if root.m.rich && !root.wrap: VerticalLayout {
-        for line in root.m.lines: HorizontalLayout {
-            alignment: start;
-            for s in line.segs: SegView { seg: s; }
-        }
-    }
-    // Длинное — с переносами по словам.
-    if root.m.rich && root.wrap: VerticalLayout {
-        for line in root.m.lines: FlexboxLayout {
-            preferred-width: line.w;
-            spacing-vertical: 2px;
-            cross-axis-alignment: center;
-            for s in line.segs: SegView { seg: s; }
-        }
+    for b in root.m.blocks: BlockView {
+        b: b;
+        out: root.m.out;
+        wrap: root.wrap;
     }
 }
 
@@ -889,6 +977,11 @@ component Bubble inherits VerticalLayout {
 
                     Meta { m: root.m; }
                 }
+                }
+                // Закрытые спойлеры открываются щелчком по сообщению.
+                if root.m.spoiler: TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { App.reveal-spoiler(root.m.id); }
                 }
             }
         }

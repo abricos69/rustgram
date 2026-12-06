@@ -16,7 +16,7 @@ use crate::store::{ChatKind, ChatRow, MediaKind, MsgRow, Store};
 use crate::tg::{self, AuthState, Cmd, Event, EventSink, Folder, HistoryMode, TgHandle};
 use crate::emoji::{self, EmojiLoader};
 use crate::{
-    AlbumCell, App, AppWindow, ChatItem, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
+    AlbumCell, App, AppWindow, ChatItem, TextBlock, TextPiece, EmojiCell, EmojiRow, FolderItem, MessageItem, PickCell, PickRow,
     RichLine, SearchItem, Seg, Tray, VersionItem,
 };
 
@@ -230,6 +230,13 @@ fn voice_secs(m: &MsgRow) -> u32 {
         (Some(mm), Some(ss)) => mm * 60 + ss,
         _ => 0,
     }
+}
+
+/// Текст показывается блоками: есть форматирование или эмодзи-картинки.
+fn needs_blocks(m: &MsgRow) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    !m.text.is_empty()
+        && (!m.entities.is_empty() || (m.text.len() <= 2000 && m.text.graphemes(true).any(emoji::is_emoji)))
 }
 
 /// Длительность видео, с: из подписи «Видео 0:15» (у видео `media_w` — ширина кадра).
@@ -564,6 +571,8 @@ struct Ui {
     voice_tempo: f32,
     /// Уже отмеченные прослушанными в этом запуске.
     listened: HashSet<(i64, i32)>,
+    /// Сообщения, где открыли спойлеры.
+    revealed: HashSet<(i64, i32)>,
     /// Размытые превью фото открытого чата (декодируются из байтов самого сообщения).
     thumbs: RefCell<HashMap<i32, Image>>,
     image_requested: HashSet<(i64, i32)>,
@@ -785,6 +794,7 @@ pub fn setup(
         voice_pending: None,
         voice_tempo: 1.0,
         listened: HashSet::new(),
+        revealed: HashSet::new(),
         thumbs: RefCell::new(HashMap::new()),
         image_requested: HashSet::new(),
         downloading: HashSet::new(),
@@ -1077,7 +1087,21 @@ fn run_bench() {
                 );
                 with_ui(|u| u.viewer_close());
             }
-            61..=282 => {}
+            // Форматирование: строки ленты из блоков StyledText.
+            284 => {
+                let line = with_ui(|u| {
+                    let t = Instant::now();
+                    u.demo_open(demo::FORMAT);
+                    format!(
+                        "formatting chat: {} rows with styles, quotes, code and spoilers built in {:.2} ms",
+                        u.shown.len(),
+                        perf::ms(t.elapsed())
+                    )
+                })
+                .unwrap_or_default();
+                log::info!(target: "rustgram::perf", "{line}");
+            }
+            61..=284 => {}
             _ => {
                 let (avatars, avatar_mb) =
                     with_ui(|u| (u.avatars.map.len(), u.avatars.bytes as f64 / 1048576.0)).unwrap_or_default();
@@ -1295,6 +1319,8 @@ fn register_callbacks(app: &App<'_>) {
     cb!(on_viewer_close, |u| u.viewer_close());
     cb!(on_viewer_play, |u| u.viewer_play());
     cb!(on_viewer_seek, |u, frac| u.viewer_seek(frac));
+    cb!(on_text_link, |u, url| u.text_link(&url));
+    cb!(on_reveal_spoiler, |u, id| u.reveal_spoiler(id));
     cb!(on_window_minimized, |u, m| {
         u.minimized = m;
         u.tg.send(Cmd::SetActive(u.visible && !m));
@@ -1346,6 +1372,12 @@ impl Ui {
             "videos" => self.demo_open(demo::VIDEOS),
             "rounds" => self.demo_open(demo::ROUNDS),
             "albums" => self.demo_open(demo::ALBUMS),
+            "formatting" => self.demo_open(demo::FORMAT),
+            // То же с открытым спойлером.
+            "formatting-open" => {
+                self.demo_open(demo::FORMAT);
+                self.reveal_spoiler(4);
+            }
             // Просмотрщик: снимок альбома (листание, подпись) и он же с зумом.
             "viewer" => {
                 self.demo_open(demo::ALBUMS);
@@ -1554,6 +1586,7 @@ impl Ui {
             Event::ViewerFrame { chat, id, buf, pos_ms, dur_ms } => self.on_viewer_frame(chat, id, buf, pos_ms, dur_ms),
             Event::MediaProgress { chat, id, done, total } => self.on_media_progress(chat, id, done, total),
             Event::VideoFile { chat, id, path } => self.on_video_file(chat, id, path),
+            Event::OpenPeer { chat, name } => self.open_peer(chat, name),
             Event::VoiceFile { chat, id, path } => {
                 if self.downloading.remove(&(chat, id)) && self.open == Some(chat) {
                     self.refresh_row(id);
@@ -2147,7 +2180,10 @@ impl Ui {
             let gs: Vec<&str> = m.text.graphemes(true).filter(|g| !g.trim().is_empty()).collect();
             !gs.is_empty() && gs.len() <= 3 && gs.iter().all(|g| emoji::is_emoji(g))
         };
-        let lines = self.rich_lines(caption, jumbo);
+        // Крупные эмодзи — картинками; иначе текст с форматированием или
+        // эмодзи-картинками — блоками (StyledText по абзацам).
+        let lines = if jumbo { self.rich_lines(caption, true) } else { None };
+        let (blocks, spoiler) = if !jumbo && needs_blocks(caption) { self.text_blocks(caption) } else { (Vec::new(), false) };
         let show_sender = is_group
             && !m.out
             && !m.service
@@ -2270,6 +2306,9 @@ impl Ui {
                 }),
             rich: lines.is_some(),
             lines: ModelRc::new(VecModel::from(lines.unwrap_or_default())),
+            formatted: !blocks.is_empty(),
+            blocks: ModelRc::new(VecModel::from(blocks)),
+            spoiler,
             jumbo,
         }
     }
@@ -3562,6 +3601,186 @@ impl Ui {
     }
 
     /// Разбивает текст на слова и эмодзи-картинки. `None` — эмодзи нет.
+    /// Блоки текста: обычный текст, цитаты, код. Абзацы — `StyledText` (стили,
+    /// ссылки, спойлеры), строки с эмодзи-картинками — сегментами по словам.
+    /// Второе значение — есть закрытые спойлеры (щелчок по сообщению их откроет).
+    fn text_blocks(&self, m: &MsgRow) -> (Vec<TextBlock>, bool) {
+        use crate::format::{self, BlockKind};
+        let _span = crate::perf::Span::new("feed.format", m.text.len());
+        let revealed = self.revealed.contains(&(m.chat_id, m.id));
+        let hide = if m.out { "#ffffffb0" } else { "#ffffff80" };
+        // Длинный текст — без эмодзи-картинок (по слову на элемент это дорого).
+        let images = m.text.len() <= 2000;
+        let parsed = format::blocks(&m.text, &m.entities);
+        let spoiler = !revealed && format::has_spoiler(&parsed);
+        let blocks = parsed
+            .into_iter()
+            .map(|b| {
+                let pieces = if b.kind == BlockKind::Pre {
+                    vec![TextPiece { text: format::styled(&b.text, &[], true, hide), ..Default::default() }]
+                } else {
+                    self.text_pieces(m, &b, revealed, hide, images)
+                };
+                TextBlock {
+                    kind: match b.kind {
+                        BlockKind::Text => 0,
+                        BlockKind::Quote => 1,
+                        BlockKind::Pre => 2,
+                    },
+                    lang: ss(&b.lang),
+                    pieces: ModelRc::new(VecModel::from(pieces)),
+                }
+            })
+            .collect();
+        (blocks, spoiler)
+    }
+
+    /// Куски блока: подряд идущие строки без эмодзи — один `StyledText`,
+    /// строка с эмодзи — сегменты (слова и картинки).
+    fn text_pieces(
+        &self,
+        m: &MsgRow,
+        b: &crate::format::Block,
+        revealed: bool,
+        hide: &str,
+        images: bool,
+    ) -> Vec<TextPiece> {
+        use crate::format::{clip, styled};
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut out = Vec::new();
+        let mut run: Option<usize> = None;
+        let mut start: usize = 0;
+        let flush_run = |out: &mut Vec<TextPiece>, from: usize, to: usize| {
+            let spans = clip(&b.spans, from, to);
+            out.push(TextPiece { text: styled(&b.text[from..to], &spans, revealed, hide), ..Default::default() });
+        };
+        for line in b.text.split('\n') {
+            let end = start + line.len();
+            if images && line.graphemes(true).any(emoji::is_emoji) {
+                if let Some(from) = run.take() {
+                    flush_run(&mut out, from, start.saturating_sub(1).max(from));
+                }
+                out.push(self.emoji_piece(m, b, start, end, revealed, hide));
+            } else if run.is_none() {
+                run = Some(start);
+            }
+            start = end + 1;
+        }
+        if let Some(from) = run {
+            flush_run(&mut out, from, b.text.len());
+        }
+        out
+    }
+
+    /// Строка с эмодзи-картинками: слова (со своими стилями) и картинки.
+    fn emoji_piece(
+        &self,
+        m: &MsgRow,
+        b: &crate::format::Block,
+        from: usize,
+        to: usize,
+        revealed: bool,
+        hide: &str,
+    ) -> TextPiece {
+        use crate::format::{Style, clip, styled};
+        use unicode_segmentation::UnicodeSegmentation;
+        let key = (m.chat_id, m.id);
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut word: Option<usize> = None;
+        let push_word = |segs: &mut Vec<Seg>, ws: usize, we: usize| {
+            if ws >= we {
+                return;
+            }
+            let text = &b.text[ws..we];
+            let spans = clip(&b.spans, ws, we);
+            if spans.is_empty() {
+                segs.push(Seg { text: ss(text), ..Default::default() });
+            } else {
+                // Пробел в конце StyledText не входит в его ширину — отдельным сегментом.
+                let word = text.trim_end_matches(' ');
+                let spans = clip(&spans, 0, word.len());
+                segs.push(Seg { text: ss(word), styled: true, st: styled(word, &spans, revealed, hide), ..Default::default() });
+                if word.len() < text.len() {
+                    segs.push(Seg { text: ss(" "), ..Default::default() });
+                }
+            }
+        };
+        for (gi, g) in b.text[from..to].grapheme_indices(true) {
+            let at = from + gi;
+            if emoji::is_emoji(g) {
+                if let Some(ws) = word.take() {
+                    push_word(&mut segs, ws, at);
+                }
+                let hidden = !revealed
+                    && b.spans.iter().any(|s| s.style == Style::Spoiler && s.start <= at && s.end > at);
+                if hidden {
+                    segs.push(Seg { text: ss("▒▒"), ..Default::default() });
+                } else {
+                    let img = self.emoji_image(g, emoji::SMALL, key);
+                    segs.push(Seg { text: ss(g), emoji: true, loaded: img.is_some(), img: img.unwrap_or_default(), ..Default::default() });
+                }
+            } else if g == " " {
+                let ws = word.take().unwrap_or(at);
+                push_word(&mut segs, ws, at + 1);
+            } else if word.is_none() {
+                word = Some(at);
+            }
+        }
+        if let Some(ws) = word {
+            push_word(&mut segs, ws, to);
+        }
+        if segs.is_empty() {
+            segs.push(Seg { text: ss(" "), ..Default::default() });
+        }
+        let w: f32 = segs.iter().map(|s| if s.emoji { 20.0 } else { text_width(&s.text) }).sum();
+        TextPiece { emoji: true, segs: ModelRc::new(VecModel::from(segs)), w: w + 2.0, ..Default::default() }
+    }
+
+    /// Щелчок по ссылке в тексте: адрес — в браузере, хэштег — поиск по чату,
+    /// команда бота — в поле ввода, упоминание — чат (если он есть в списке).
+    fn text_link(&mut self, url: &str) {
+        if let Some(tag) = url.strip_prefix("tg-hashtag:") {
+            let app = self.app();
+            app.set_search_all(false);
+            app.set_search_query(ss(tag));
+            app.set_search_open(true);
+            self.search(tag.to_string());
+        } else if let Some(cmd) = url.strip_prefix("tg-cmd:") {
+            let app = self.app();
+            app.set_draft(ss(format!("{cmd} ")));
+            app.set_focus_request(app.get_focus_request() + 1);
+        } else if let Some(name) = url.strip_prefix("tg-mention:") {
+            if self.demo {
+                self.toast(format!("@{name}: в демо нет сети"), false);
+            } else {
+                self.tg.send(Cmd::ResolveUsername(name.to_string()));
+            }
+        } else if let Some(id) = url.strip_prefix("tg-user:").and_then(|x| x.parse::<i64>().ok()) {
+            self.open_peer(id, String::new());
+        } else if ["https://", "http://", "mailto:", "tel:"].iter().any(|p| url.starts_with(p)) {
+            open_path(url);
+        }
+    }
+
+    /// Открыть чат по id из ссылки: если он есть в списке чатов.
+    fn open_peer(&mut self, chat: i64, name: String) {
+        if self.chats.contains_key(&chat) {
+            self.open_chat(chat, None);
+        } else {
+            let who = if name.is_empty() { "Этот чат".to_string() } else { format!("@{name}") };
+            self.toast(format!("{who} — не в списке ваших чатов"), false);
+        }
+    }
+
+    /// Открыть спойлеры сообщения.
+    fn reveal_spoiler(&mut self, id: i32) {
+        let Some(chat) = self.open else { return };
+        let target = self.caption_id(id);
+        if self.revealed.insert((chat, target)) {
+            self.refresh_row(id);
+        }
+    }
+
     fn rich_lines(&self, m: &MsgRow, jumbo: bool) -> Option<Vec<RichLine>> {
         use unicode_segmentation::UnicodeSegmentation;
         if m.text.is_empty() || m.text.len() > 2000 || !m.text.graphemes(true).any(emoji::is_emoji) {
@@ -3588,6 +3807,7 @@ impl Ui {
                         emoji: true,
                         loaded: img.is_some(),
                         img: img.unwrap_or_default(),
+                        ..Default::default()
                     });
                 } else if g == " " {
                     if !jumbo {

@@ -16,6 +16,8 @@ pub const VIDEOS: i64 = 1008;
 pub const ROUNDS: i64 = 1009;
 /// Чат с альбомами.
 pub const ALBUMS: i64 = 1010;
+/// Чат с форматированием текста.
+pub const FORMAT: i64 = 1011;
 
 /// Кружок для демо: MP4 H.264 384×384 + AAC, звук — демо-голосовое, а полоса
 /// на картинке пульсирует с его громкостью (видно, совпадают ли звук и видео). 11 с, 100 КБ.
@@ -110,6 +112,7 @@ pub fn seed(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_videos(store));
     chats.push(seed_rounds(store));
     chats.push(seed_albums(store));
+    chats.push(seed_format(store));
     chats[1].pinned = 0;
     chats[3].muted = true;
     chats[4].last_out = true;
@@ -192,6 +195,9 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
         if store.get_message(ALBUMS, 10).is_none_or(|m| m.media_w != 640) {
             store.upsert_chats(&[seed_albums(store)]);
         }
+        if store.get_message(FORMAT, 2).is_none() {
+            store.upsert_chats(&[seed_format(store)]);
+        }
         if store.get_message(STICKERS, 10).is_none() {
             store.upsert_chats(&[seed_stickers(store)]);
         }
@@ -218,6 +224,7 @@ pub fn seed_big(store: &Store) -> Vec<ChatRow> {
     chats.push(seed_videos(store));
     chats.push(seed_rounds(store));
     chats.push(seed_albums(store));
+    chats.push(seed_format(store));
     store.upsert_chats(&chats);
     seed_avatars(&chats);
 
@@ -445,6 +452,64 @@ fn seed_albums(store: &Store) -> ChatRow {
     msgs.push(msg(ALBUMS, 18, true, "Вы", 500, "Красиво! Каждый снимок открывается по клику"));
     store.upsert_messages(&msgs, false);
     chat(ALBUMS, "Альбомы", ChatKind::User, "Вы: Красиво! Каждый снимок открывается по клику", 380, 0)
+}
+
+/// Форматирование: стили, ссылки, спойлер, цитата, код, эмодзи со стилями.
+fn seed_format(store: &Store) -> ChatRow {
+    use grammers_client::tl::enums::MessageEntity as E;
+    use grammers_client::tl::types as t;
+    // Смещения сущностей — в UTF-16, как у Telegram: по первому вхождению `part`.
+    let at = |text: &str, part: &str| -> (i32, i32) {
+        let b = text.find(part).unwrap_or(0);
+        (text[..b].encode_utf16().count() as i32, part.encode_utf16().count() as i32)
+    };
+    type Make = fn(i32, i32) -> E;
+    let bold: Make = |offset, length| E::Bold(t::MessageEntityBold { offset, length });
+    let italic: Make = |offset, length| E::Italic(t::MessageEntityItalic { offset, length });
+    let under: Make = |offset, length| E::Underline(t::MessageEntityUnderline { offset, length });
+    let strike: Make = |offset, length| E::Strike(t::MessageEntityStrike { offset, length });
+    let code: Make = |offset, length| E::Code(t::MessageEntityCode { offset, length });
+    let spoiler: Make = |offset, length| E::Spoiler(t::MessageEntitySpoiler { offset, length });
+    let url: Make = |offset, length| E::Url(t::MessageEntityUrl { offset, length });
+    let mention: Make = |offset, length| E::Mention(t::MessageEntityMention { offset, length });
+    let hashtag: Make = |offset, length| E::Hashtag(t::MessageEntityHashtag { offset, length });
+    let command: Make = |offset, length| E::BotCommand(t::MessageEntityBotCommand { offset, length });
+    let email: Make = |offset, length| E::Email(t::MessageEntityEmail { offset, length });
+    let quote: Make = |offset, length| E::Blockquote(t::MessageEntityBlockquote { collapsed: false, offset, length });
+    let mk = |text: &str, parts: &[(&str, Make)]| -> Vec<E> {
+        parts.iter().map(|(part, f)| { let (o, l) = at(text, part); f(o, l) }).collect()
+    };
+
+    let t1 = "Жирный, курсив, подчёркнутый, зачёркнутый и код — всё в одной строке.";
+    let t2 = "Ссылки: https://telegram.org, текстовая ссылка, @durov, #rust, /start и mail@example.com";
+    let t3 = "Спойлер: концовка фильма — сюрприз! Щёлкните по сообщению, чтобы открыть.";
+    let t4 = "Правило проекта:\nСкорость — это фича. Каждое изменение — с замером.\nТак и живём.";
+    let t5 = "Код:\nfn main() {\n    println!(\"Привет, Rustgram!\");\n}";
+    let t6 = "🔥 Горячая новость: эмодзи и стили вместе 🚀";
+    let t7 = "Пересечение: жирный курсив целиком";
+    let mut e2 = mk(t2, &[("https://telegram.org", url), ("@durov", mention), ("#rust", hashtag), ("/start", command), ("mail@example.com", email)]);
+    let (o, l) = at(t2, "текстовая ссылка");
+    e2.push(E::TextUrl(t::MessageEntityTextUrl { offset: o, length: l, url: "https://github.com/abricos69/rustgram".into() }));
+    let (o, _) = at(t5, "fn main()");
+    let len = t5.encode_utf16().count() as i32 - o;
+    let e5 = vec![E::Pre(t::MessageEntityPre { offset: o, length: len, language: "rust".into() })];
+    let items: Vec<(i32, bool, &str, Vec<E>)> = vec![
+        (2, false, t1, mk(t1, &[("Жирный", bold), ("курсив", italic), ("подчёркнутый", under), ("зачёркнутый", strike), ("код", code)])),
+        (3, false, t2, e2),
+        (4, true, t3, mk(t3, &[("концовка фильма — сюрприз", spoiler)])),
+        (5, false, t4, mk(t4, &[("Скорость — это фича. Каждое изменение — с замером.", quote), ("Скорость", bold)])),
+        (6, true, t5, e5),
+        (7, false, t6, mk(t6, &[("Горячая новость", bold), ("стили", italic)])),
+        (8, true, t7, mk(t7, &[("жирный курсив", bold), ("курсив целиком", italic)])),
+    ];
+    let mut msgs = Vec::new();
+    for (id, out, text, ents) in items {
+        let mut m = msg(FORMAT, id, out, if out { "Вы" } else { "Форматирование" }, 900 - id as i64 * 20, text);
+        m.entities = crate::format::pack(&ents);
+        msgs.push(m);
+    }
+    store.upsert_messages(&msgs, false);
+    chat(FORMAT, "Форматирование", ChatKind::User, "Вы: Пересечение: жирный курсив целиком", 300, 0)
 }
 
 /// Демо-«фотография»: небо, солнце, два хребта гор и вода, цвета — от `seed`. JPEG.

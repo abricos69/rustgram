@@ -165,6 +165,8 @@ pub struct MsgRow {
     pub media_loc: Vec<u8>,
     /// Адрес фото в полном размере (просмотрщик); формат — как у `media_loc`.
     pub full_loc: Vec<u8>,
+    /// Форматирование текста: сущности Telegram (см. `format.rs`), пусто — нет.
+    pub entities: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,7 +249,7 @@ CREATE INDEX IF NOT EXISTS edits_by_msg ON edits(chat_id, msg_id);
 
 const MSG_COLS: &str = "chat_id, id, sender_id, sender_name, out, date, text, media_kind, media_desc, \
      media_w, media_h, media_size, media_path, reply_to, fwd_from, edit_date, deleted_at, edits, service, grouped_id, \
-     thumb, media_loc, full_loc";
+     thumb, media_loc, full_loc, entities";
 
 /// Те же колонки с префиксом `m.` (для запросов с JOIN).
 fn msg_cols_m() -> &'static str {
@@ -329,6 +331,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              COMMIT;",
         )?;
     }
+    if version < 5 {
+        // v5: форматирование текста — сущности Telegram (TL-сериализация grammers).
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE messages ADD COLUMN entities BLOB;
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -398,6 +409,7 @@ fn msg_from_row(r: &Row<'_>) -> rusqlite::Result<MsgRow> {
         thumb: r.get::<_, Option<Vec<u8>>>(20)?.unwrap_or_default(),
         media_loc: r.get::<_, Option<Vec<u8>>>(21)?.unwrap_or_default(),
         full_loc: r.get::<_, Option<Vec<u8>>>(22)?.unwrap_or_default(),
+        entities: r.get::<_, Option<Vec<u8>>>(23)?.unwrap_or_default(),
     })
 }
 
@@ -630,7 +642,7 @@ impl Store {
             let sel = format!("SELECT {MSG_COLS}, fts FROM messages WHERE chat_id = ?1 AND id = ?2");
             let ins = format!(
                 "INSERT OR REPLACE INTO messages({MSG_COLS}, fts) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"
             );
             let (Ok(mut sel), Ok(mut ins), Ok(mut ins_edit), Ok(mut fts_add), Ok(mut fts_del)) = (
                 tx.prepare_cached(&sel),
@@ -646,7 +658,7 @@ impl Store {
 
             for m in msgs {
                 let old = sel
-                    .query_row(params![m.chat_id, m.id], |r| Ok((msg_from_row(r)?, r.get::<_, i64>(23)?)))
+                    .query_row(params![m.chat_id, m.id], |r| Ok((msg_from_row(r)?, r.get::<_, i64>(24)?)))
                     .optional()
                     .ok()
                     .flatten();
@@ -719,6 +731,7 @@ impl Store {
                     (!row.thumb.is_empty()).then_some(&row.thumb),
                     (!row.media_loc.is_empty()).then_some(&row.media_loc),
                     (!row.full_loc.is_empty()).then_some(&row.full_loc),
+                    (!row.entities.is_empty()).then_some(&row.entities),
                     fts
                 ]);
                 out.push(UpsertOutcome {
@@ -1070,7 +1083,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(ids(&s.search(None, "стар", 10)), vec![2, 1]);
         let v: i32 = s.db().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
         // Повторное открытие не мигрирует второй раз.
         drop(s);
         let s = Store::open(&path).unwrap();
